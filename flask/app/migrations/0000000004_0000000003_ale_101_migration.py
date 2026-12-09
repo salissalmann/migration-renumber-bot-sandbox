@@ -12,3 +12,4 @@ def upgrade(migration):
 def downgrade(migration):
     migration.execute("DROP TABLE feature_ale_101")
     migration.update_version_table(version=down_revision)
+# sneaky edit
