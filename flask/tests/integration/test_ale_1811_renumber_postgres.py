@@ -387,14 +387,80 @@ class RenumberPostgresE2E(unittest.TestCase):
         self.assertDeployed(self.deploy(self.checkout("main", "after"), prod), prod, 8)
         self.assertNotIn("feature_a", self.tables(prod))
 
-    def test_edited_merged_migration_is_not_deployed(self):
-        self.sb.open_pr("pr-a", {name(7, 6, "a"): feature(7, 6, "a")})
-        self.sb.merge("pr-a")
+    # --- 7. hotfix that reached a deployed branch before main --------------
+
+    def test_hotfix_on_uat_then_back_to_main_keeps_prod_and_fresh_builds_equal(self):
+        self.sb.promote_to_uat()  # uat = seed (6)
+        prod = self.create_db("prod")
+        self.assertDeployed(self.deploy(self.checkout("uat", "uat0"), prod), prod, 6)
+        self.sb.open_pr("pr-o", {name(7, 6, "o"): feature(7, 6, "o")})
+        self.sb.merge("pr-o")
+        self.sb.bot()  # main: O is 7 (not deployed)
+        hot = self.sb.open_pr("hotfix-h", {name(7, 6, "h"): feature(7, 6, "h")}, base="origin/uat")
+        cases.run(hot, "git", "push", "-q", "origin", "hotfix-h:uat")
+        self.assertDeployed(self.deploy(self.checkout("uat", "uat1"), prod), prod, 7)  # prod ran H as 7
+        back = self.sb.clone("back")
+        cases.run(back, "git", "checkout", "-q", "-B", "backmerge", "origin/main")
+        cases.run(back, "git", "merge", "-q", "--no-edit", "origin/uat")
+        cases.run(back, "git", "push", "-q", "origin", "backmerge")
+        self.sb.merge("backmerge")
         self.sb.bot()
-        self.sb.open_pr("pr-b", {name(7, 6, "a"): "# edited\n" + feature(7, 6, "a"),
-                                 name(8, 7, "b"): feature(8, 7, "b")})
+        build = self.checkout("main", "after")
+        self.assertTrue((build / name(7, 6, "h")).exists())
+        self.assertTrue((build / name(8, 7, "o")).exists())
+        self.assertDeployed(self.deploy(build, prod), prod, 8)
+        self.assertEqual(self.runs(prod), ["up:h", "up:o"])
+        fresh = self.create_db("fresh")
+        self.assertDeployed(self.deploy(build, fresh), fresh, 8)
+        self.assertEqual(self.tables(fresh), self.tables(prod))
+
+    # --- 8. reverting a migration a later one depends on --------------------
+
+    def _dependent(self):
+        child = textwrap.dedent(f'''\
+            revision = "{n(8)}"
+            down_revision = "{n(7)}"
+
+
+            def upgrade(migration):
+                migration.execute("CREATE TABLE child_b (id int, a_id int REFERENCES feature_a (id))")
+                migration.update_version_table(version=revision)
+
+
+            def downgrade(migration):
+                migration.execute("DROP TABLE child_b")
+                migration.update_version_table(version=down_revision)
+            ''')
+        self.sb.open_pr("pr-a", {name(7, 6, "a"): feature(7, 6, "a").replace("(id int)", "(id int PRIMARY KEY)")})
+        merge_a = self.sb.merge("pr-a")
+        self.sb.bot()
+        self.sb.open_pr("pr-b", {name(8, 7, "b"): child})
         self.sb.merge("pr-b")
-        self.assertEqual(self.sb.bot()["status"], "invalid")
+        self.sb.bot()
+        return merge_a
+
+    def _ci_on_revert_pr(self, merge_a) -> subprocess.CompletedProcess:
+        """What fresh-db CI does on the revert PR: the merge ref, numbered like the bot will, built empty."""
+        repo = self.sb.clone("revert-pr")
+        cases.run(repo, "git", "checkout", "-q", "-b", "revert-a")
+        cases.run(repo, "git", "revert", "--no-edit", "-m", "1", merge_a)
+        cases.run(repo, "git", "checkout", "-q", "--detach", "origin/main")
+        cases.run(repo, "git", "merge", "-q", "--no-ff", "-m", "merge ref", "revert-a")
+        cases.run(repo, sys.executable, str(cases.SCRIPT), "repair", "--since", "HEAD^1")
+        return self.deploy(repo / MIGRATIONS, self.create_db("ci"))
+
+    def test_reverting_a_migration_others_depend_on_fails_ci_before_merge(self):
+        merge_a = self._dependent()
+        result = self._ci_on_revert_pr(merge_a)  # dropped: child_b references a table that never exists
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("Halting", result.stdout)
+
+    def test_same_after_deploy_the_undo_fails_in_ci_not_on_prod(self):
+        merge_a = self._dependent()
+        self.sb.promote_to_uat()
+        result = self._ci_on_revert_pr(merge_a)  # undo: DROP TABLE feature_a is blocked by child_b
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("revert_a", result.stdout)
 
 
 if __name__ == "__main__":

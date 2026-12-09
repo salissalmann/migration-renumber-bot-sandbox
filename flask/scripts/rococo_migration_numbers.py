@@ -47,6 +47,7 @@ Standard library only.
 import argparse
 import ast
 import json
+import os
 import re
 import subprocess
 import sys
@@ -58,7 +59,9 @@ FILE_RE = re.compile(r"^(\d{10})_(\d{10})_([A-Za-z0-9_]+)\.py$")
 NUMBER_RE = re.compile(r"^\d{10}$")
 ROOT_PARENT = "0000000000"
 COMMIT_MESSAGE = "chore(migrations): renumber migrations to follow main"
-DEPLOYED_BRANCHES = ("uat", "prod2")
+# Branches deploys run from (.github/workflows/deploy.yml). Override with
+# MIGRATION_DEPLOYED_BRANCHES="uat prod2".
+DEPLOYED_BRANCHES = tuple(os.environ.get("MIGRATION_DEPLOYED_BRANCHES", "uat prod2").split())
 STATE_TAG = "migration-bot/checked"
 
 
@@ -314,6 +317,7 @@ class Plan:
     writes: list = field(default_factory=list)    # (file name, source)
     renamed: list = field(default_factory=list)   # (old name, new name)
     reverted: list = field(default_factory=list)  # (name, "dropped" | "undone", undo file name or "")
+    warnings: list = field(default_factory=list)
 
     def __bool__(self):
         return bool(self.deletes or self.writes)
@@ -323,35 +327,51 @@ def _next(head: str) -> str:
     return f"{int(head) + 1:010d}"
 
 
-def plan_repair(start: list, current: list, order: dict = None, deployed: set = frozenset(),
+def plan_repair(start: list, current: list, order: dict = None, deployed: list = (),
                 allow_revert: bool = True) -> Plan:
     """What makes `current` one valid chain again, given that `start` was the last valid one.
 
     `order` maps a file name to a sort key (the merge it arrived in); new
-    files are numbered in that order, then by their own revision. `deployed`
-    is the set of file names on a deployed branch.
+    files are numbered in that order, then by their own revision.
+    `deployed` is the chain on the deployed branches (uat/prod2), as
+    Migrations in order: those keep their names and come first, so a
+    hotfix that reached a deployed branch before main keeps its number and
+    main's undeployed migrations move after it.
+
+    Reverts (files in `start` missing from `current`): a deployed one is put
+    back and undone by a new migration at the end; an undeployed one is
+    dropped.
     """
     if chain_problems(start):
         raise MigrationError("the starting chain is not valid")
     by_name = {m.name: m for m in current}
     start_chain = chain_order(start)
+    # An edited merged migration got past the PR check (an admin override, like
+    # the ALE-1635 fix to 372): keep it where it is, use the edited version, warn.
     edited = sorted(m.name for m in start_chain if m.name in by_name and by_name[m.name].source != m.source)
-    if edited:
-        raise MigrationError(f"migrations already on main were edited: {', '.join(edited)}")
-    # A start file that is here under another name was renumbered by the bot
-    # already (CI re-checking an older range): it is the same migration.
+    start_chain = [by_name[m.name] if m.name in edited else m for m in start_chain]
+    deployed = list(deployed)
+    deployed_by_name = {m.name: m for m in deployed}
+    # A deployed migration edited on main afterwards (e.g. made to work on a fresh
+    # database) keeps its name and place; the edit itself is the author's call.
+    changed = sorted(m.name for m in current if m.name in deployed_by_name
+                     and deployed_by_name[m.name].source != m.source)
+
+    # A start file that is here under another name was renumbered already
+    # (by the bot, or a bot commit was reverted): it is the same migration.
     start_names = {m.name for m in start}
     by_identity = {(m.suffix, identity(m)): m for m in current if m.name not in start_names and m.revision}
     for i, m in enumerate(start_chain):
-        moved = by_identity.get((m.suffix, identity(m))) if m.name not in by_name else None
-        if moved:
-            start_chain[i] = moved
-    kept = {m.name for m in start_chain}
+        if m.name not in by_name:
+            moved = by_identity.pop((m.suffix, identity(m)), None)
+            if moved:
+                start_chain[i] = moved
+    in_chain = {m.name for m in start_chain}
     gone = [m for m in start_chain if m.name not in by_name]
     if gone and not allow_revert:
         raise Backout(f"migrations on the base are missing here: {', '.join(m.name for m in gone)}; "
                       "merge the base into this branch first")
-    new = [m for m in current if m.name not in start_names and m.name not in kept]
+    new = [m for m in current if m.name not in in_chain]
     broken = [f"{m.name}: {m.error}" for m in new if m.error and not m.revision]
     if broken:
         raise MigrationError("cannot renumber malformed migrations: " + "; ".join(broken))
@@ -359,35 +379,50 @@ def plan_repair(start: list, current: list, order: dict = None, deployed: set = 
     new.sort(key=lambda m: (order.get(m.name, 0), int(m.revision), m.name))
 
     plan = Plan()
-    head = chain_head(start)
-    moved = [m for m in start_chain if m.name not in start_names]
-    if moved and not gone:
-        # Renumbered before; put them back in line from the first one.
-        first = next(i for i, m in enumerate(start_chain) if m.name not in start_names)
-        head = start_chain[first - 1].revision if first else ROOT_PARENT
-        for m in start_chain[first:]:
-            head = _renumber_into(plan, m, head)
-    if gone and any(m.name in deployed for m in gone):
-        # Databases ran them: keep the files, undo them at the end (newest first).
-        for m in gone:
-            plan.writes.append((m.name, m.source))
-        for m in reversed(gone):
+    if edited:
+        plan.warnings.append(f"merged migrations were edited (kept in place; databases that already ran "
+                             f"them do not see the edit): {', '.join(edited)}")
+    if changed:
+        plan.warnings.append(f"differ from the deployed copies (left as they are): {', '.join(changed)}")
+    items = []  # ("migration", Migration) or ("undo", Migration it undoes)
+    for m in start_chain:
+        if m in gone:
+            if m.name in deployed_by_name:
+                plan.writes.append((m.name, m.source))  # databases ran it: keep it
+                items.append(("migration", m))
+            else:
+                plan.reverted.append((m.name, "dropped", ""))
+            continue
+        items.append(("migration", m))
+    items += [("undo", m) for m in reversed(gone) if m.name in deployed_by_name]
+    items += [("migration", m) for m in new]
+
+    # Deployed migrations first, under their own names, in their order.
+    present = {m.name for kind, m in items if kind == "migration"}
+    pinned = []
+    for m in deployed:
+        if m.name not in present:
+            plan.warnings.append(
+                f"{m.name} is on a deployed branch but not on main: merge that hotfix into main; "
+                "until then promoting main to uat/prod2 fails its migration check")
+            break
+        pinned.append(m.name)
+    first = {name: i for i, name in enumerate(pinned)}
+    items.sort(key=lambda item: (0, first[item[1].name]) if item[0] == "migration" and item[1].name in first
+               else (1, 0))  # stable: everything else keeps its order
+
+    head = ROOT_PARENT
+    for kind, m in items:
+        if kind == "undo":
             revision = _next(head)
             name = f"{revision}_{head}_revert_{m.suffix}.py"
             plan.writes.append((name, undo_source(m, revision, head)))
             plan.reverted.append((m.name, "undone", name))
             head = revision
-    elif gone:
-        # Never deployed: drop them and close the gap.
-        first = start_chain.index(gone[0])
-        head = start_chain[first - 1].revision if first else ROOT_PARENT
-        for m in start_chain[first:]:
-            if m in gone:
-                plan.reverted.append((m.name, "dropped", ""))
-                continue
+        elif m.name in first or (m.down_revision == head and not m.error):
+            head = m.revision  # already in place
+        else:
             head = _renumber_into(plan, m, head)
-    for m in new:
-        head = _renumber_into(plan, m, head)
     return plan
 
 
@@ -396,7 +431,10 @@ def _renumber_into(plan: Plan, m: Migration, head: str) -> str:
     new_name = f"{revision}_{head}_{m.suffix}.py"
     new_source = renumber_source(m.source, m, revision, head)
     if new_name != m.name or new_source != m.source:
-        plan.deletes.append(m.name)
+        if m.name not in [name for name, _ in plan.writes]:
+            plan.deletes.append(m.name)
+        else:  # it was being restored: restore it under the new name instead
+            plan.writes = [(name, source) for name, source in plan.writes if name != m.name]
         plan.writes.append((new_name, new_source))
         if new_name != m.name:
             plan.renamed.append((m.name, new_name))
@@ -450,14 +488,45 @@ def _ref_exists(repo: Path, ref: str) -> bool:
     return git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}", check=False).returncode == 0
 
 
-def deployed_names(repo: Path, branches=DEPLOYED_BRANCHES) -> set:
-    names = set()
+DEPLOYED_WARNINGS = []
+
+
+def deployed_chain(repo: Path, branches=DEPLOYED_BRANCHES) -> list:
+    """The migrations on the deployed branches, in chain order (the longest of them).
+
+    Every deployed branch's chain must be a prefix of the longest one;
+    otherwise uat and prod2 ran different migrations under the same number
+    and a person has to reconcile them.
+    """
+    chains = []
     for branch in branches:
         for ref in (f"origin/{branch}", branch):
             if _ref_exists(repo, ref):
-                names.update(list_ref(repo, ref))
+                migrations = load_ref(repo, ref)
+                problems = chain_problems(migrations)
+                if problems:
+                    # Not a branch anything deploys from in this state (e.g. abandoned):
+                    # ignore it rather than block every merge.
+                    warning = f"ignoring deployed branch {branch}: its migration chain is broken ({problems[0][:120]})"
+                    if warning not in DEPLOYED_WARNINGS:
+                        DEPLOYED_WARNINGS.append(warning)
+                    break
+                chains.append((branch, chain_order(migrations)))
                 break
-    return names
+    if not chains:
+        return []
+    chains.sort(key=lambda c: len(c[1]), reverse=True)
+    longest_branch, longest = chains[0]
+    for branch, chain in chains[1:]:
+        for a, b in zip(chain, longest):
+            if a.name != b.name or a.source != b.source:
+                raise MigrationError(f"{branch} has {a.name} where {longest_branch} has {b.name}: "
+                                     "the deployed branches disagree, a person has to reconcile them")
+    return longest
+
+
+def deployed_names(repo: Path, branches=DEPLOYED_BRANCHES) -> set:
+    return {m.name for m in deployed_chain(repo, branches)}
 
 
 def repair(repo: Path, ref: str = "HEAD", commit: bool = False, base: str = None, since: str = None,
@@ -474,20 +543,20 @@ def repair(repo: Path, ref: str = "HEAD", commit: bool = False, base: str = None
     repo = Path(repo)
     directory = repo / MIGRATIONS_PATH
     current = load_directory(directory)
-    result = {"status": "ok", "renamed": [], "reverted": [], "detail": ""}
-    if not base and not since and not chain_problems(current):
-        return result
-    tip = base or since or ref
-    start = last_valid_commit(repo, tip)
-    if base:
-        order, arrived_in, left_in = history(repo, start, base)
-        last = len(order) + 1
-        order = {m.name: order.get(m.name, last) for m in current}
-    else:
-        order, arrived_in, left_in = history(repo, start, ref)
+    result = {"status": "ok", "renamed": [], "reverted": [], "warnings": [], "detail": ""}
     try:
-        plan = plan_repair(load_ref(repo, start), current, order,
-                           deployed=deployed_names(repo, deployed_branches), allow_revert=not base)
+        deployed = deployed_chain(repo, deployed_branches)
+        if not base and not since and not chain_problems(current) and not deployed:
+            return result
+        tip = base or since or ref
+        start = last_valid_commit(repo, tip)
+        if base:
+            order, arrived_in, left_in = history(repo, start, base)
+            last = len(order) + 1
+            order = {m.name: order.get(m.name, last) for m in current}
+        else:
+            order, arrived_in, left_in = history(repo, start, ref)
+        plan = plan_repair(load_ref(repo, start), current, order, deployed=deployed, allow_revert=not base)
     except Backout as exc:
         return dict(result, status="backout", detail=str(exc))
     except MigrationError as exc:
@@ -503,8 +572,10 @@ def repair(repo: Path, ref: str = "HEAD", commit: bool = False, base: str = None
             (directory / name).write_bytes(data)
         return dict(result, status="invalid", detail="\n".join(problems))
     revert_commit = left_in.get(plan.reverted[0][0], "") if plan.reverted else ""
-    result["renamed"] = [[old, new, arrived_in.get(old) or revert_commit] for old, new in plan.renamed]
+    result["renamed"] = [[old, new, arrived_in.get(old) or revert_commit or arrived_in.get(new, "")]
+                         for old, new in plan.renamed]
     result["reverted"] = [[name, how, undo, left_in.get(name, "")] for name, how, undo in plan.reverted]
+    result["warnings"] = DEPLOYED_WARNINGS + plan.warnings
     if plan:
         result["status"] = "renumbered"
         if commit:
@@ -519,7 +590,7 @@ def repair(repo: Path, ref: str = "HEAD", commit: bool = False, base: str = None
 def repair_and_push(repo: Path, branch: str = "main", attempts: int = 5,
                     deployed_branches=DEPLOYED_BRANCHES) -> dict:
     """Repair the tip of origin/<branch>, push, and move the bot's tag; retry if main moved meanwhile."""
-    result = {"status": "push_rejected", "renamed": [], "reverted": [], "detail": ""}
+    result = {"status": "push_rejected", "renamed": [], "reverted": [], "warnings": [], "detail": ""}
     tag = f"refs/tags/{STATE_TAG}"
     for _ in range(attempts):
         git(repo, "fetch", "-q", "origin", branch)
@@ -543,32 +614,47 @@ def repair_and_push(repo: Path, branch: str = "main", attempts: int = 5,
     return result
 
 
-def revert_merge(repo: Path, merge: str) -> str:
-    """Commit a revert of merge commit `merge` on the current branch; returns the new commit.
+def revert_commits(repo: Path, commits: list) -> str:
+    """Commit one revert of the given commits (a merge commit, a squash commit, or every
+    commit of a rebase-merged PR) on the current branch; returns the new commit.
 
-    The merge's migrations are found by content (numbers ignored), so this works
-    when the bot renamed them after the merge.
+    The reverted migrations are found by content (numbers ignored), so this works
+    when the bot renamed them after the merge. Conflicts outside migrations stop it.
     """
     repo = Path(repo)
-    subject = git(repo, "log", "-1", "--format=%s", merge).stdout.strip()
-    added = git(repo, "diff", "--name-only", "--diff-filter=A", f"{merge}^1", merge, "--", MIGRATIONS_PATH).stdout.split()
-    git(repo, "revert", "--no-commit", "-m", "1", merge, check=False)
-    conflicted = git(repo, "diff", "--name-only", "--diff-filter=U").stdout.split()
-    others = [path for path in conflicted if not path.startswith(MIGRATIONS_PATH + "/")]
-    if others:
-        git(repo, "revert", "--abort", check=False)
-        raise MigrationError("the revert conflicts outside migrations, resolve by hand: " + ", ".join(others))
-    for path in conflicted:
-        git(repo, "rm", "-q", "--force", "--ignore-unmatch", path)
-    wanted = set()
-    for path in added:
-        m = parse_migration(Path(path).name, git(repo, "show", f"{merge}:{path}").stdout)
-        wanted.add((m.suffix, identity(m)))
+    commits = [git(repo, "rev-parse", "--verify", f"{c}^{{commit}}").stdout.strip() for c in commits]
+    commits = git(repo, "rev-list", "--no-walk", "--topo-order", *commits).stdout.split()  # newest first
+    wanted, subjects = set(), []
+    for commit in commits:
+        parents = git(repo, "rev-list", "--parents", "-n", "1", commit).stdout.split()[1:]
+        subjects.append(git(repo, "log", "-1", "--format=%s", commit).stdout.strip())
+        added = git(repo, "diff", "--name-only", "--diff-filter=A", f"{commit}^1", commit,
+                    "--", MIGRATIONS_PATH).stdout.split()
+        for path in added:
+            m = parse_migration(Path(path).name, git(repo, "show", f"{commit}:{path}").stdout)
+            wanted.add((m.suffix, identity(m)))
+        mainline = ["-m", "1"] if len(parents) > 1 else []
+        git(repo, "revert", "--no-commit", *mainline, commit, check=False)
+        conflicted = git(repo, "diff", "--name-only", "--diff-filter=U").stdout.split()
+        others = [path for path in conflicted if not path.startswith(MIGRATIONS_PATH + "/")]
+        if others:
+            git(repo, "revert", "--abort", check=False)
+            git(repo, "reset", "-q", "--hard", "HEAD", check=False)
+            raise MigrationError("the revert conflicts outside migrations, resolve by hand: " + ", ".join(others))
+        for path in conflicted:
+            git(repo, "rm", "-q", "--force", "--ignore-unmatch", path)
+        git(repo, "revert", "--quit", check=False)
     for m in load_directory(repo / MIGRATIONS_PATH):
         if (m.suffix, identity(m)) in wanted:
             git(repo, "rm", "-q", "--force", f"{MIGRATIONS_PATH}/{m.name}")
-    git(repo, "commit", "-q", "--no-verify", "-m", f'Revert "{subject}"', "-m", f"This reverts commit {merge}.")
+    title = f'Revert "{subjects[-1]}"' if len(commits) == 1 else f"Revert {len(commits)} commits: {subjects[-1]}"
+    git(repo, "commit", "-q", "--no-verify", "-m", title,
+        "-m", "\n".join(f"This reverts commit {c}." for c in commits))
     return git(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+def revert_merge(repo: Path, merge: str) -> str:
+    return revert_commits(repo, [merge])
 
 
 def check(repo: Path, base: str = None, strict: bool = False) -> int:
@@ -586,19 +672,26 @@ def check(repo: Path, base: str = None, strict: bool = False) -> int:
             "so two PRs never add the same file name (GitHub would block the merge with a conflict)"
             for m in added if not m.error and m.suffix == "migration"
         ]
-        changed, notes = merged_changes(merged, current)
+        changed, more_notes = merged_changes(merged, current)
         problems += changed
+        notes += more_notes
         if not strict and not problems:
             if chain_problems(merged):
                 notes.append("main is waiting for the renumber bot; numbers will be assigned at merge")
             else:
                 try:
-                    plan = plan_repair(merged, current, deployed=deployed_names(Path(repo)))
+                    deployed = deployed_chain(Path(repo))
+                except MigrationError as exc:
+                    notes.append(f"deployed branches: {exc}")
+                    deployed = []
+                try:
+                    plan = plan_repair(merged, current, deployed=deployed)
                 except MigrationError as exc:
                     problems.append(str(exc))
                 else:
                     notes += [f"{old} will become {new} when this PR merges" for old, new in plan.renamed]
                     notes += [f"{undo} will be added to undo {name}" for name, how, undo in plan.reverted if undo]
+                    notes += plan.warnings
     if problems:
         print("[migrations] Migration files need fixing:", file=sys.stderr)
         for problem in problems:
@@ -607,6 +700,28 @@ def check(repo: Path, base: str = None, strict: bool = False) -> int:
     for note in notes:
         print(f"[migrations] Note: {note} (automatic, nothing to do).")
     print("[migrations] OK")
+    return 0
+
+
+def check_deployed(repo: Path, main_ref: str = "origin/main", branches=DEPLOYED_BRANCHES) -> int:
+    """After a push to a deployed branch: is every deployed migration also on main?"""
+    try:
+        deployed = deployed_chain(repo, branches)
+    except MigrationError as exc:
+        print(f"[migrations] {exc}", file=sys.stderr)
+        return 1
+    on_main = {m.name: m for m in load_ref(repo, main_ref)}
+    missing = [m.name for m in deployed if m.name not in on_main]
+    differ = [m.name for m in deployed if m.name in on_main and on_main[m.name].source != m.source]
+    for warning in DEPLOYED_WARNINGS:
+        print(f"[migrations] Note: {warning}")
+    if differ:
+        print(f"[migrations] Note: edited on main after deploy (fine if intended): {', '.join(differ)}")
+    if missing:
+        print("[migrations] Deployed migrations that are not on main (merge the hotfix into main; the bot "
+              "then puts main's own migrations after it): " + ", ".join(missing), file=sys.stderr)
+        return 1
+    print("[migrations] OK: every deployed migration is on main")
     return 0
 
 
@@ -622,17 +737,21 @@ def main(argv=None) -> int:
     r.add_argument("--branch", default="main")
     r.add_argument("--base", help="put this branch's new migrations after REF (e.g. origin/main)")
     r.add_argument("--since", help="last commit known good (CI on a PR: HEAD^1), to see reverts")
-    v = sub.add_parser("revert")
-    v.add_argument("merge", help="the merge commit of the PR to revert")
-    for p in (c, r, v):
+    v = sub.add_parser("revert", help="revert merged PR commits (merge, squash or all rebased commits)")
+    v.add_argument("commits", nargs="+")
+    d = sub.add_parser("check-deployed")
+    d.add_argument("--main", default="origin/main")
+    for p in (c, r, v, d):
         p.add_argument("--repo", type=Path, default=None)
     args = parser.parse_args(argv)
     repo = args.repo or Path(git(Path.cwd(), "rev-parse", "--show-toplevel").stdout.strip())
     try:
         if args.command == "check":
             return check(repo, args.base, args.strict)
+        if args.command == "check-deployed":
+            return check_deployed(repo, args.main)
         if args.command == "revert":
-            print(revert_merge(repo, args.merge))
+            print(revert_commits(repo, args.commits))
             return 0
         if args.push:
             result = repair_and_push(repo, args.branch)

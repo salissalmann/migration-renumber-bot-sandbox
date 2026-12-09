@@ -30,6 +30,7 @@ status="$(field "$result" status)"
 case "$status" in
   ok|renumbered)
     bot_commit="$(git rev-parse HEAD)"
+    python3 -c 'import json,sys; [print("::warning::" + w) for w in json.loads(sys.argv[1]).get("warnings", [])]' "$result"
     # One comment per merged PR: its renumbered files and the migrations it backed out.
     lines_file="${RUNNER_TEMP:-/tmp}/ale1811-lines.tsv"
     python3 - "$result" <<'PY' > "$lines_file"
@@ -47,11 +48,18 @@ PY
       echo "Migration chain on $BRANCH is valid; nothing to do."
       exit 0
     fi
-    for commit in $(cut -f1 "$lines_file" | sort -u); do
-      lines="$(awk -F'\t' -v c="$commit" '$1 == c { print $2 }' "$lines_file")"
-      echo "::notice::migrations fixed after merge $commit:"$'\n'"$lines"
+    # Commit -> PR (a rebase merge brings several commits of one PR), then one comment per PR.
+    by_pr="${RUNNER_TEMP:-/tmp}/ale1811-by-pr.tsv"
+    : > "$by_pr"
+    for commit in $(cut -f1 "$lines_file" | awk '!seen[$0]++'); do
       pr="$(pr_for_commit "$commit")"
-      [ -n "$pr" ] || { echo "::warning::no PR found for $commit"; continue; }
+      [ -n "$pr" ] || { echo "::warning::no PR found for $commit"; pr="none"; }
+      awk -F'\t' -v c="$commit" -v p="$pr" '$1 == c { print p "\t" $2 }' "$lines_file" >> "$by_pr"
+    done
+    for pr in $(cut -f1 "$by_pr" | awk '!seen[$0]++'); do
+      lines="$(awk -F'\t' -v p="$pr" '$1 == p { print $2 }' "$by_pr")"
+      echo "::notice::migrations fixed (PR $pr):"$'\n'"$lines"
+      [ "$pr" != "none" ] || continue
       gh pr comment "$pr" --body "<!-- ale-1811-migration-renumber -->
 I fixed the migration numbers on \`$BRANCH\` after this merge (commit $bot_commit):
 $lines
