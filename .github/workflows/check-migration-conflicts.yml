@@ -7,7 +7,8 @@ name: Check Migration Conflicts
 #     or a file name that disagrees with them);
 #   * a new file without a ticket in its name: two PRs adding the same
 #     `<rev>_<down>_migration.py` is a git conflict that blocks the merge;
-#   * a migration already on main that the PR edits, renames or deletes.
+#   * a migration already on main that the PR edits or renames.
+# Deleting a merged migration is a revert: allowed, handled by the bot.
 # It prints the numbers the PR's migrations will get if it merged now.
 
 on:
@@ -42,4 +43,8 @@ jobs:
           python-version: '3.11'
 
       - name: Check migration files
-        run: python flask/scripts/rococo_migration_numbers.py check --base HEAD^1
+        run: |
+          # Deployed branches: a migration this PR backs out is undone (not
+          # dropped) if it already reached one of them.
+          git fetch -q --depth=1 origin uat prod2 || true
+          python flask/scripts/rococo_migration_numbers.py check --base HEAD^1

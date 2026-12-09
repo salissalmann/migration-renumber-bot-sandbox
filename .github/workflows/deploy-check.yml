@@ -47,7 +47,7 @@ jobs:
         run: psql -h 127.0.0.1 -U ale -d ale_fresh -v ON_ERROR_STOP=1 -f services/postgres/dbVersion.sql
       - name: Number the migrations as they will be after the merge
         run: |
-          result="$(python flask/scripts/rococo_migration_numbers.py repair)"
+          result="$(python flask/scripts/rococo_migration_numbers.py repair --since HEAD^1)"
           echo "$result"
           case "$result" in *'"status": "ok"'*|*'"status": "renumbered"'*) ;; *) exit 1 ;; esac
       - name: Run every migration on the empty database

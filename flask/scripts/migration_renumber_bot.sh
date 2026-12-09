@@ -28,25 +28,32 @@ echo "$result"
 status="$(field "$result" status)"
 
 case "$status" in
-  ok)
-    echo "Migration chain on $BRANCH is valid; nothing to renumber."
-    ;;
-
-  renumbered)
+  ok|renumbered)
     bot_commit="$(git rev-parse HEAD)"
-    # One comment per merged PR, listing that PR's renamed files.
-    python3 - "$result" <<'PY' > "${RUNNER_TEMP:-/tmp}/ale1811-renamed.tsv"
+    # One comment per merged PR: its renumbered files and the migrations it backed out.
+    lines_file="${RUNNER_TEMP:-/tmp}/ale1811-lines.tsv"
+    python3 - "$result" <<'PY' > "$lines_file"
 import json, sys
-for old, new, commit in json.loads(sys.argv[1])["renamed"]:
-    print(f"{commit}\t{old}\t{new}")
+r = json.loads(sys.argv[1])
+for old, new, commit in r["renamed"]:
+    print(f"{commit}\t- `{old}` → `{new}`")
+for name, how, undo, commit in r["reverted"]:
+    if how == "dropped":
+        print(f"{commit}\t- `{name}` was backed out. It never reached uat/prod2, so it is gone and the migrations after it moved up.")
+    else:
+        print(f"{commit}\t- `{name}` was backed out after it reached uat/prod2. Databases ran it, so it stays and `{undo}` undoes it on every database.")
 PY
-    for commit in $(cut -f1 "${RUNNER_TEMP:-/tmp}/ale1811-renamed.tsv" | sort -u); do
-      lines="$(awk -F'\t' -v c="$commit" '$1 == c { printf "- `%s` → `%s`\n", $2, $3 }' "${RUNNER_TEMP:-/tmp}/ale1811-renamed.tsv")"
-      echo "::notice::renumbered (merge $commit):"$'\n'"$lines"
+    if [ ! -s "$lines_file" ]; then
+      echo "Migration chain on $BRANCH is valid; nothing to do."
+      exit 0
+    fi
+    for commit in $(cut -f1 "$lines_file" | sort -u); do
+      lines="$(awk -F'\t' -v c="$commit" '$1 == c { print $2 }' "$lines_file")"
+      echo "::notice::migrations fixed after merge $commit:"$'\n'"$lines"
       pr="$(pr_for_commit "$commit")"
       [ -n "$pr" ] || { echo "::warning::no PR found for $commit"; continue; }
       gh pr comment "$pr" --body "<!-- ale-1811-migration-renumber -->
-Another migration reached \`$BRANCH\` first, so I gave this PR's migrations the next numbers (commit $bot_commit):
+I fixed the migration numbers on \`$BRANCH\` after this merge (commit $bot_commit):
 $lines
 
 Nothing to do in this PR. **If you ran these migrations on your local database**, roll them back *before* you pull \`$BRANCH\` (\`rococo-postgres rb\` once per migration, with this branch still checked out), then pull and restart. See $DOCS." >/dev/null

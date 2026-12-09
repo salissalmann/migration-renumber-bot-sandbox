@@ -326,24 +326,75 @@ class RenumberPostgresE2E(unittest.TestCase):
         self.assertFalse({"feature_a", "feature_b1", "feature_b2"} & self.tables(db))
         self.assertDeployed(self.deploy(build, db), db, 9)
 
-    # --- 6. backout --------------------------------------------------------
+    # --- 6. reverts --------------------------------------------------------
 
-    def test_backout_is_not_deployed_until_a_person_fixes_main(self):
+    def _a_then_b_deployed(self):
         self.sb.open_pr("pr-a", {name(7, 6, "a"): feature(7, 6, "a")})
         merge_a = self.sb.merge("pr-a")
+        self.sb.bot()
         self.sb.open_pr("pr-b", {name(8, 7, "b"): feature(8, 7, "b")})
         self.sb.merge("pr-b")
+        self.sb.bot()
         prod = self.create_db("prod")
         self.assertDeployed(self.deploy(self.checkout("main", "before"), prod), prod, 8)
-        cases.run(self.sb.devops, "git", "fetch", "-q", "origin")
-        cases.run(self.sb.devops, "git", "checkout", "-q", "-B", "main", "origin/main")
-        cases.run(self.sb.devops, "git", "revert", "--no-edit", "-m", "1", merge_a)
-        cases.run(self.sb.devops, "git", "push", "-q", "origin", "main")
-        self.assertEqual(self.sb.bot()["status"], "backout")
-        refused = self.deploy(self.checkout("main", "after"), prod)
-        self.assertEqual(refused.returncode, 1, refused.stdout)
+        self.sb.promote_to_uat()  # what prod runs is on a deployed branch
+        return merge_a, prod
+
+    def test_revert_after_deploy_is_undone_on_prod_and_matches_a_fresh_build(self):
+        merge_a, prod = self._a_then_b_deployed()
+        self.sb.revert(merge_a)
+        result = self.sb.bot()
+        self.assertEqual(result["reverted"][0][1], "undone")
+        build = self.checkout("main", "after")
+        self.assertDeployed(self.deploy(build, prod), prod, 9)
+        self.assertEqual(self.runs(prod), ["up:a", "up:b", "down:a"])
+        self.assertNotIn("feature_a", self.tables(prod))
+        self.assertIn("feature_b", self.tables(prod))
+
+        fresh = self.create_db("fresh")
+        self.assertDeployed(self.deploy(build, fresh), fresh, 9)
+        self.assertEqual(self.tables(fresh), self.tables(prod))
+
+        # The undo migration rolls back too: rb brings feature_a back.
+        self.assertEqual(self.rococo(build, prod, "rb").returncode, 0)
         self.assertEqual(self.version(prod), n(8))
         self.assertIn("feature_a", self.tables(prod))
+        self.assertDeployed(self.deploy(build, prod), prod, 9)
+        self.assertNotIn("feature_a", self.tables(prod))
+
+    def test_revert_before_deploy_is_dropped_and_the_rest_still_builds(self):
+        self.sb.open_pr("pr-a", {name(7, 6, "a"): feature(7, 6, "a")})
+        merge_a = self.sb.merge("pr-a")
+        self.sb.bot()
+        self.sb.open_pr("pr-b", {name(8, 7, "b"): feature(8, 7, "b")})
+        self.sb.merge("pr-b")
+        self.sb.bot()
+        self.sb.revert(merge_a)
+        self.assertEqual(self.sb.bot()["reverted"][0][1], "dropped")
+        fresh = self.create_db("fresh")
+        self.assertDeployed(self.deploy(self.checkout("main", "after"), fresh), fresh, 7)
+        self.assertEqual(self.runs(fresh), ["up:b"])
+
+    def test_revert_of_the_newest_deployed_migration(self):
+        self.sb.open_pr("pr-a", {name(7, 6, "a"): feature(7, 6, "a")})
+        merge_a = self.sb.merge("pr-a")
+        self.sb.bot()
+        prod = self.create_db("prod")
+        self.assertDeployed(self.deploy(self.checkout("main", "before"), prod), prod, 7)
+        self.sb.promote_to_uat()
+        self.sb.revert(merge_a)
+        self.sb.bot()
+        self.assertDeployed(self.deploy(self.checkout("main", "after"), prod), prod, 8)
+        self.assertNotIn("feature_a", self.tables(prod))
+
+    def test_edited_merged_migration_is_not_deployed(self):
+        self.sb.open_pr("pr-a", {name(7, 6, "a"): feature(7, 6, "a")})
+        self.sb.merge("pr-a")
+        self.sb.bot()
+        self.sb.open_pr("pr-b", {name(7, 6, "a"): "# edited\n" + feature(7, 6, "a"),
+                                 name(8, 7, "b"): feature(8, 7, "b")})
+        self.sb.merge("pr-b")
+        self.assertEqual(self.sb.bot()["status"], "invalid")
 
 
 if __name__ == "__main__":
