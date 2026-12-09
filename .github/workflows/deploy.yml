@@ -1,0 +1,26 @@
+name: Deploy Backend
+
+# Sandbox stand-in for ale-backend's deploy.yml: a manual run from any branch
+# to an environment. Like the real one it runs a job with `environment:`, so
+# GitHub records a deployment (environment + commit). Nothing is deployed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Deployment target
+        required: true
+        type: choice
+        options: [qa, uat, prod2]
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy Backend to ${{ inputs.target }} from ${{ github.ref_name }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: ls flask/app/migrations | grep -v __ | tail -5
