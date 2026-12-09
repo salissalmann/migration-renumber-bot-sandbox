@@ -29,7 +29,14 @@ status="$(field "$result" status)"
 
 case "$status" in
   ok|renumbered)
-    bot_commit="$(git rev-parse HEAD)"
+    # HEAD is the bot's commit when it changed files; otherwise the merge itself (nothing to rename).
+    if [ "$(git log -1 --format=%an HEAD)" = "$(git config user.name)" ]; then
+      bot_commit="$(git rev-parse HEAD)"; merged="$(git rev-parse HEAD^1)"
+      intro="I fixed the migration numbers on \`$BRANCH\` after this merge (commit $bot_commit):"
+    else
+      bot_commit=""; merged="$(git rev-parse HEAD)"
+      intro="Migrations on \`$BRANCH\` after this merge (no file needed renaming):"
+    fi
     python3 -c 'import json,sys; [print("::warning::" + w) for w in json.loads(sys.argv[1]).get("warnings", [])]' "$result"
     # One comment per merged PR: its renumbered files and the migrations it backed out.
     lines_file="${RUNNER_TEMP:-/tmp}/ale1811-lines.tsv"
@@ -49,19 +56,23 @@ PY
       exit 0
     fi
     # Commit -> PR (a rebase merge brings several commits of one PR), then one comment per PR.
+    # A commit with no PR (a direct push, a bot commit) is reported on the PR that triggered this run.
     by_pr="${RUNNER_TEMP:-/tmp}/ale1811-by-pr.tsv"
     : > "$by_pr"
-    for commit in $(cut -f1 "$lines_file" | awk '!seen[$0]++'); do
-      pr="$(pr_for_commit "$commit")"
-      [ -n "$pr" ] || { echo "::warning::no PR found for $commit"; pr="none"; }
+    trigger_pr="$(pr_for_commit "$merged")"
+    while IFS= read -r commit; do
+      pr=""
+      [ -z "$commit" ] || pr="$(pr_for_commit "$commit")"
+      [ -n "$pr" ] || pr="${trigger_pr:-none}"
+      [ "$pr" != "none" ] || echo "::warning::no PR found for ${commit:-a moved migration}"
       awk -F'\t' -v c="$commit" -v p="$pr" '$1 == c { print p "\t" $2 }' "$lines_file" >> "$by_pr"
-    done
+    done < <(cut -f1 "$lines_file" | awk '!seen[$0]++')
     for pr in $(cut -f1 "$by_pr" | awk '!seen[$0]++'); do
       lines="$(awk -F'\t' -v p="$pr" '$1 == p { print $2 }' "$by_pr")"
       echo "::notice::migrations fixed (PR $pr):"$'\n'"$lines"
       [ "$pr" != "none" ] || continue
       gh pr comment "$pr" --body "<!-- ale-1811-migration-renumber -->
-I fixed the migration numbers on \`$BRANCH\` after this merge (commit $bot_commit):
+$intro
 $lines
 
 Nothing to do in this PR. **If you ran these migrations on your local database**, roll them back *before* you pull \`$BRANCH\` (\`rococo-postgres rb\` once per migration, with this branch still checked out), then pull and restart. See $DOCS." >/dev/null

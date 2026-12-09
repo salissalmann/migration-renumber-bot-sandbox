@@ -529,6 +529,14 @@ def deployed_names(repo: Path, branches=DEPLOYED_BRANCHES) -> set:
     return {m.name for m in deployed_chain(repo, branches)}
 
 
+def _added_in(repo: Path, ref: str, name: str) -> str:
+    """The first-parent commit that put `name` on `ref` (a file merged before
+    the start that moved now, e.g. after a hotfix merged back): its PR gets told."""
+    out = git(repo, "log", "-1", "--first-parent", "--diff-filter=A", "--format=%H", ref, "--",
+              f"{MIGRATIONS_PATH}/{name}", check=False)
+    return out.stdout.strip()
+
+
 def repair(repo: Path, ref: str = "HEAD", commit: bool = False, base: str = None, since: str = None,
            deployed_branches=DEPLOYED_BRANCHES) -> dict:
     """Make the working tree's migrations one valid chain again. Returns a dict.
@@ -572,7 +580,8 @@ def repair(repo: Path, ref: str = "HEAD", commit: bool = False, base: str = None
             (directory / name).write_bytes(data)
         return dict(result, status="invalid", detail="\n".join(problems))
     revert_commit = left_in.get(plan.reverted[0][0], "") if plan.reverted else ""
-    result["renamed"] = [[old, new, arrived_in.get(old) or revert_commit or arrived_in.get(new, "")]
+    result["renamed"] = [[old, new, arrived_in.get(old) or revert_commit or arrived_in.get(new)
+                          or _added_in(repo, ref, old)]
                          for old, new in plan.renamed]
     result["reverted"] = [[name, how, undo, left_in.get(name, "")] for name, how, undo in plan.reverted]
     result["warnings"] = DEPLOYED_WARNINGS + plan.warnings
