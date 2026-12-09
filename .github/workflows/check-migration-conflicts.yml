@@ -15,6 +15,8 @@ on:
   pull_request:
     branches:
       - main
+      - uat
+      - prod2
     types:
       - opened
       - reopened
@@ -47,4 +49,9 @@ jobs:
           # Deployed branches: a migration this PR backs out is undone (not
           # dropped) if it already reached one of them.
           for b in uat prod2; do git fetch -q --depth=1 origin "+refs/heads/$b:refs/remotes/origin/$b" || true; done
-          python flask/scripts/rococo_migration_numbers.py check --base HEAD^1
+          if [ "${{ github.base_ref }}" = main ]; then
+            python flask/scripts/rococo_migration_numbers.py check --base HEAD^1
+          else
+            # No bot on deployed branches: the result of this merge must already be one chain.
+            python flask/scripts/rococo_migration_numbers.py check --strict
+          fi

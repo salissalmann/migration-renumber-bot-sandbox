@@ -128,13 +128,43 @@ class Sandbox:
         run(repo, "git", "push", "-q", "-f", "origin", f"{branch}:{branch}")
         return repo
 
-    def merge(self, branch: str) -> str:
-        """What the GitHub Merge button does: a --no-ff merge of the PR into main."""
+    def merge(self, branch: str, method: str = "merge") -> str:
+        """What GitHub's merge button does: "merge" (--no-ff), "squash" or "rebase"."""
         run(self.devops, "git", "fetch", "-q", "origin")
         run(self.devops, "git", "checkout", "-q", "-B", "main", "origin/main")
-        run(self.devops, "git", "merge", "-q", "--no-ff", "-m", f"Merge pull request from {branch}", f"origin/{branch}")
+        if method == "merge":
+            run(self.devops, "git", "merge", "-q", "--no-ff", "-m", f"Merge pull request from {branch}", f"origin/{branch}")
+        elif method == "squash":
+            run(self.devops, "git", "merge", "-q", "--squash", f"origin/{branch}")
+            run(self.devops, "git", "commit", "-q", "-m", f"{branch} (squashed)")
+        elif method == "rebase":
+            run(self.devops, "git", "checkout", "-q", "-B", "rebase-tmp", f"origin/{branch}")
+            run(self.devops, "git", "rebase", "-q", "origin/main")
+            run(self.devops, "git", "checkout", "-q", "main")
+            run(self.devops, "git", "merge", "-q", "--ff-only", "rebase-tmp")
         run(self.devops, "git", "push", "-q", "origin", "main")
         return run(self.devops, "git", "rev-parse", "HEAD").stdout.strip()
+
+    def open_pr_commits(self, branch: str, commits: list, base: str = "origin/main") -> Path:
+        """A PR with one commit per dict of files (for rebase merges)."""
+        repo = self.tmp / f"dev-{branch}"
+        if not repo.exists():
+            repo = self.clone(f"dev-{branch}")
+        run(repo, "git", "fetch", "-q", "origin")
+        run(repo, "git", "checkout", "-q", "-B", branch, base)
+        for i, files in enumerate(commits):
+            for name, source in files.items():
+                path = repo / name if "/" in name else repo / MIGRATIONS / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(source)
+            run(repo, "git", "add", "-A")
+            run(repo, "git", "commit", "-q", "-m", f"{branch}: commit {i + 1}")
+        run(repo, "git", "push", "-q", "-f", "origin", f"{branch}:{branch}")
+        return repo
+
+    def push_branch(self, branch: str, ref: str = "origin/main") -> None:
+        run(self.devops, "git", "fetch", "-q", "origin")
+        run(self.devops, "git", "push", "-q", "-f", "origin", f"{ref}:refs/heads/{branch}")
 
     def bot(self, repo: Path = None) -> dict:
         """The workflow step: repair origin/main and push."""
@@ -488,19 +518,22 @@ class RenumberAtMergeTests(unittest.TestCase):
         self.assertEqual(json.loads(out.stdout)["status"], "ok", out.stdout)
         self.assertEqual(run(repo, "git", "status", "--porcelain").stdout, "")
 
-    def test_edited_merged_migration_is_refused(self):
+    def test_edited_merged_migration_is_kept_with_a_warning(self):
+        # The PR check blocks this; if an admin merges it anyway the bot must not jam.
         self.sb.open_pr("pr-a", {f"{n(7)}_{n(6)}_a.py": migration_source(7, 6)})
         self.sb.open_pr("pr-b", {
             f"{n(7)}_{n(6)}_b.py": migration_source(7, 6),
             fname(6, 5): migration_source(6, 5, "edited"),
         })
         self.sb.merge("pr-a")
+        self.sb.bot()
         self.sb.merge("pr-b")
-        before = self.sb.main_sha()
         result = self.sb.bot()
-        self.assertEqual(result["status"], "invalid")
-        self.assertIn(fname(6, 5), result["detail"])
-        self.assertEqual(self.sb.main_sha(), before)
+        self.assertEqual(result["status"], "renumbered")
+        self.assertTrue(any(fname(6, 5) in w for w in result["warnings"]), result)
+        self.assertIn('"""edited"""', self.sb.main_source(fname(6, 5)))
+        self.assertEqual(self.sb.main_chain_problems(), [])
+        self.assertEqual(self.sb.bot()["status"], "ok")  # and the next run is clean
 
     def test_malformed_new_migration_is_refused(self):
         self.sb.open_pr("pr-a", {f"{n(7)}_{n(6)}_a.py": "revision = None\n"})
@@ -519,6 +552,195 @@ class RenumberAtMergeTests(unittest.TestCase):
         src = self.sb.main_source(f"{n(7)}_{n(6)}_a.py")
         self.assertIn(f'revision = "{n(7)}"', src)
         self.assertIn(f'down_revision = "{n(6)}"', src)
+
+
+class MoreScenarioTests(unittest.TestCase):
+    """Squash/rebase merges, bot-commit reverts, lost tag, force-push, hotfixes on deployed branches."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.sb = Sandbox(Path(self._tmp.name))
+        self.sb.open_pr("pr-a", {f"{n(7)}_{n(6)}_a.py": migration_source(7, 6)})
+        self.sb.merge("pr-a")
+        self.sb.bot()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def files_after_seed(self):
+        return [f for f in self.sb.main_files() if f not in SEED]
+
+    def test_squash_merge_clash_is_renumbered(self):
+        self.sb.open_pr("pr-b", {f"{n(7)}_{n(6)}_b.py": migration_source(7, 6), "app/code_b.py": "B = 1\n"})
+        squash = self.sb.merge("pr-b", "squash")
+        result = self.sb.bot()
+        self.assertEqual(result["renamed"], [[f"{n(7)}_{n(6)}_b.py", f"{n(8)}_{n(7)}_b.py", squash]])
+        self.assertEqual(self.sb.main_chain_problems(), [])
+
+    def test_rebase_merge_of_two_commits_is_renumbered_in_order(self):
+        self.sb.open_pr_commits("pr-b", [{f"{n(7)}_{n(6)}_b1.py": migration_source(7, 6)},
+                                         {f"{n(8)}_{n(7)}_b2.py": migration_source(8, 7)}])
+        self.sb.merge("pr-b", "rebase")
+        result = self.sb.bot()
+        self.assertEqual([r[1] for r in result["renamed"]], [f"{n(8)}_{n(7)}_b1.py", f"{n(9)}_{n(8)}_b2.py"])
+        self.assertEqual(self.sb.main_chain_problems(), [])
+
+    def test_revert_of_a_squash_merged_pr_reverts_code_and_migrations(self):
+        self.sb.open_pr("pr-b", {f"{n(7)}_{n(6)}_b.py": migration_source(7, 6)})
+        repo = self.sb.tmp / "dev-pr-b"
+        (repo / "app").mkdir(exist_ok=True)
+        (repo / "app" / "code_b.py").write_text("B = 1\n")
+        run(repo, "git", "add", "-A")
+        run(repo, "git", "commit", "-q", "-m", "code")
+        run(repo, "git", "push", "-q", "-f", "origin", "pr-b:pr-b")
+        squash = self.sb.merge("pr-b", "squash")
+        self.sb.bot()  # b becomes 8_7
+        self.sb.revert(squash, tool=True)
+        tree = run(self.sb.origin, "git", "ls-tree", "-r", "--name-only", "main").stdout
+        self.assertNotIn("app/code_b.py", tree)  # the code is reverted too
+        self.assertNotIn(f"{n(8)}_{n(7)}_b.py", self.sb.main_files())
+        self.assertEqual(self.sb.bot()["reverted"][0][:2], [f"{n(8)}_{n(7)}_b.py", "dropped"])
+
+    def test_revert_of_a_rebase_merged_pr_with_two_commits(self):
+        self.sb.open_pr_commits("pr-b", [{f"{n(7)}_{n(6)}_b1.py": migration_source(7, 6)},
+                                         {f"{n(8)}_{n(7)}_b2.py": migration_source(8, 7), "app/code_b.py": "B\n"}])
+        before = run(self.sb.origin, "git", "rev-parse", "main").stdout.strip()
+        self.sb.merge("pr-b", "rebase")
+        commits = run(self.sb.origin, "git", "rev-list", f"{before}..main").stdout.split()
+        self.sb.bot()
+        run(self.sb.devops, "git", "fetch", "-q", "origin")
+        run(self.sb.devops, "git", "checkout", "-q", "-B", "main", "origin/main")
+        run(self.sb.devops, sys.executable, str(SCRIPT), "revert", *commits)
+        run(self.sb.devops, "git", "push", "-q", "origin", "main")
+        self.assertEqual(self.files_after_seed(), [f"{n(7)}_{n(6)}_a.py"])
+        self.assertNotIn("app/code_b.py", run(self.sb.origin, "git", "ls-tree", "-r", "--name-only", "main").stdout)
+        self.assertEqual(sorted(r[1] for r in self.sb.bot()["reverted"]), ["dropped", "dropped"])
+
+    def test_someone_reverts_the_bot_commit_and_the_bot_fixes_it_again(self):
+        self.sb.open_pr("pr-b", {f"{n(7)}_{n(6)}_b.py": migration_source(7, 6)})
+        self.sb.merge("pr-b")
+        self.sb.bot()
+        bot_commit = self.sb.main_sha()
+        run(self.sb.devops, "git", "fetch", "-q", "origin")
+        run(self.sb.devops, "git", "checkout", "-q", "-B", "main", "origin/main")
+        run(self.sb.devops, "git", "revert", "--no-edit", bot_commit)
+        run(self.sb.devops, "git", "push", "-q", "origin", "main")
+        self.assertTrue(self.sb.main_chain_problems())
+        result = self.sb.bot()
+        self.assertEqual(result["reverted"], [])
+        self.assertEqual(self.files_after_seed(), [f"{n(7)}_{n(6)}_a.py", f"{n(8)}_{n(7)}_b.py"])
+        self.assertEqual(self.sb.main_chain_problems(), [])
+
+    def test_bot_tag_deleted_still_works(self):
+        run(self.sb.origin, "git", "tag", "-d", numbers.STATE_TAG)
+        run(self.sb.bot_repo, "git", "tag", "-d", numbers.STATE_TAG, check=False)
+        self.sb.open_pr("pr-b", {f"{n(7)}_{n(6)}_b.py": migration_source(7, 6)})
+        self.sb.merge("pr-b")
+        self.assertEqual(self.sb.bot()["status"], "renumbered")
+        self.assertEqual(self.sb.main_chain_problems(), [])
+        self.assertEqual(run(self.sb.origin, "git", "rev-parse", numbers.STATE_TAG).stdout.strip(), self.sb.main_sha())
+
+    def test_main_force_pushed_back_past_the_tag(self):
+        self.sb.open_pr("pr-b", {f"{n(8)}_{n(7)}_b.py": migration_source(8, 7)})
+        self.sb.merge("pr-b")
+        self.sb.bot()
+        run(self.sb.devops, "git", "push", "-q", "-f", "origin", "origin/main~2:refs/heads/main")
+        self.assertEqual(self.sb.bot()["status"], "ok")  # tag is not on main any more: start over
+        self.sb.open_pr("pr-c", {f"{n(7)}_{n(6)}_c.py": migration_source(7, 6)})
+        self.sb.merge("pr-c")
+        self.sb.bot()
+        self.assertEqual(self.sb.main_chain_problems(), [])
+
+    def test_hotfix_on_uat_keeps_its_number_when_merged_back_to_main(self):
+        self.sb.promote_to_uat()  # uat ends at 7 (a)
+        # main moves on: O takes 8, not deployed
+        self.sb.open_pr("pr-o", {f"{n(8)}_{n(7)}_o.py": migration_source(8, 7)})
+        self.sb.merge("pr-o")
+        self.sb.bot()
+        # hotfix H goes straight to uat as 8
+        hot = self.sb.open_pr("hotfix-h", {f"{n(8)}_{n(7)}_h.py": migration_source(8, 7)}, base="origin/uat")
+        run(hot, "git", "push", "-q", "origin", "hotfix-h:uat")
+        run(self.sb.bot_repo, "git", "fetch", "-q", "origin", "+refs/heads/uat:refs/remotes/origin/uat")
+        out = run(self.sb.bot_repo, sys.executable, str(SCRIPT), "check-deployed", check=False)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn(f"{n(8)}_{n(7)}_h.py", out.stderr)
+        # a main merge meanwhile: bot works and warns
+        self.sb.open_pr("pr-p", {f"{n(9)}_{n(8)}_p.py": migration_source(9, 8)})
+        self.sb.merge("pr-p")
+        result = self.sb.bot()
+        self.assertTrue(any("hotfix" in w for w in result["warnings"]), result)
+        # promoting main to uat now would clash: the uat PR check refuses
+        prom = self.sb.clone("promote")
+        run(prom, "git", "checkout", "-q", "-B", "promote", "origin/uat")
+        run(prom, "git", "merge", "-q", "--no-edit", "origin/main")
+        self.assertNotEqual(self.sb.check(prom, "--strict").returncode, 0)
+        # the hotfix comes back to main: H keeps 8 everywhere, main's own move after it
+        back = self.sb.clone("back")
+        run(back, "git", "checkout", "-q", "-B", "backmerge", "origin/main")
+        run(back, "git", "merge", "-q", "--no-edit", "origin/uat")
+        run(back, "git", "push", "-q", "origin", "backmerge")
+        self.sb.merge("backmerge")
+        result = self.sb.bot()
+        self.assertEqual(self.files_after_seed(), [f"{n(7)}_{n(6)}_a.py", f"{n(8)}_{n(7)}_h.py",
+                                                   f"{n(9)}_{n(8)}_o.py", f"{n(10)}_{n(9)}_p.py"])
+        self.assertEqual(self.sb.main_chain_problems(), [])
+        self.assertEqual(result["warnings"], [])
+
+    def test_uat_and_prod2_disagree_stops_the_bot(self):
+        self.sb.promote_to_uat()
+        hot = self.sb.open_pr("hot-uat", {f"{n(8)}_{n(7)}_u.py": migration_source(8, 7)}, base="origin/uat")
+        run(hot, "git", "push", "-q", "origin", "hot-uat:uat")
+        hot2 = self.sb.open_pr("hot-prod", {f"{n(8)}_{n(7)}_p.py": migration_source(8, 7)}, base="origin/main")
+        run(hot2, "git", "push", "-q", "-f", "origin", "hot-prod:prod2")
+        self.sb.open_pr("pr-x", {f"{n(8)}_{n(7)}_x.py": migration_source(8, 7)})
+        self.sb.merge("pr-x")
+        result = self.sb.bot()
+        self.assertEqual(result["status"], "invalid")
+        self.assertIn("disagree", result["detail"])
+
+    def test_broken_deployed_branch_is_ignored_with_a_warning(self):
+        broken = self.sb.clone("broken")
+        run(broken, "git", "checkout", "-q", "-B", "uat", "origin/main")
+        run(broken, "git", "rm", "-q", f"{MIGRATIONS}/{fname(5, 2)}")
+        run(broken, "git", "commit", "-q", "-m", "broken uat")
+        run(broken, "git", "push", "-q", "-f", "origin", "uat")
+        self.sb.open_pr("pr-b", {f"{n(7)}_{n(6)}_b.py": migration_source(7, 6)})
+        self.sb.merge("pr-b")
+        result = self.sb.bot()
+        self.assertEqual(result["status"], "renumbered")
+        self.assertTrue(any("ignoring deployed branch uat" in w for w in result["warnings"]))
+
+    def test_mixed_revert_undoes_the_deployed_and_drops_the_rest(self):
+        self.sb.promote_to_uat()  # a (7) deployed
+        self.sb.open_pr("pr-b", {f"{n(8)}_{n(7)}_b.py": migration_source(8, 7)})
+        self.sb.merge("pr-b")
+        self.sb.bot()  # b (8) not deployed
+        run(self.sb.devops, "git", "fetch", "-q", "origin")
+        run(self.sb.devops, "git", "checkout", "-q", "-B", "main", "origin/main")
+        run(self.sb.devops, "git", "rm", "-q", f"{MIGRATIONS}/{n(7)}_{n(6)}_a.py", f"{MIGRATIONS}/{n(8)}_{n(7)}_b.py")
+        run(self.sb.devops, "git", "commit", "-q", "-m", "back out a and b")
+        run(self.sb.devops, "git", "push", "-q", "origin", "main")
+        result = self.sb.bot()
+        self.assertEqual(sorted(r[:3] for r in result["reverted"]), [
+            [f"{n(7)}_{n(6)}_a.py", "undone", f"{n(8)}_{n(7)}_revert_a.py"],
+            [f"{n(8)}_{n(7)}_b.py", "dropped", ""],
+        ])
+        self.assertEqual(self.files_after_seed(), [f"{n(7)}_{n(6)}_a.py", f"{n(8)}_{n(7)}_revert_a.py"])
+
+    def test_deployed_migration_edited_on_main_is_left_alone_with_a_warning(self):
+        self.sb.promote_to_uat()
+        run(self.sb.devops, "git", "fetch", "-q", "origin")
+        run(self.sb.devops, "git", "checkout", "-q", "-B", "main", "origin/main")
+        path = self.sb.devops / MIGRATIONS / f"{n(7)}_{n(6)}_a.py"
+        path.write_text(path.read_text() + "# fixed for fresh databases\n")
+        run(self.sb.devops, "git", "commit", "-qam", "fix a")
+        run(self.sb.devops, "git", "push", "-q", "origin", "main")
+        self.sb.bot()  # tag moves (the edit happened outside the bot's view)
+        self.sb.open_pr("pr-b", {f"{n(7)}_{n(6)}_b.py": migration_source(7, 6)})
+        self.sb.merge("pr-b")
+        result = self.sb.bot()
+        self.assertEqual(result["renamed"][0][1], f"{n(8)}_{n(7)}_b.py")
+        self.assertTrue(any("differ from the deployed" in w for w in result["warnings"]))
 
 
 class PullRequestCheckTests(unittest.TestCase):
@@ -715,14 +937,13 @@ class BotScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn(f"`{n(8)}_{n(7)}_revert_a.py` undoes it", comments[15])
 
-    def test_edited_merged_migration_fails_the_run(self):
-        self.run_bot()  # the bot has checked main once (its tag exists)
+    def test_warnings_are_printed_for_the_log(self):
+        self.run_bot()
         self.sb.open_pr("pr-a", {f"{n(7)}_{n(6)}_a.py": migration_source(7, 6), fname(6, 5): "# edited\n" + migration_source(6, 5)})
         self.prs[self.sb.merge("pr-a")] = 16
         result, comments = self.run_bot()
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("::error::", result.stdout)
-        self.assertIn("invalid", comments[16])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("::warning::merged migrations were edited", result.stdout)
 
 
 class HelperTests(unittest.TestCase):
