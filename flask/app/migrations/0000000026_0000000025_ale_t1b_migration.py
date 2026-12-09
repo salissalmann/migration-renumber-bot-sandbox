@@ -1,7 +1,7 @@
 """ale_t1b"""
 
-revision = "0000000025"
-down_revision = "0000000024"
+revision = "0000000026"
+down_revision = "0000000025"
 
 
 def upgrade(migration):
