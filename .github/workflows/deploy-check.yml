@@ -1,0 +1,66 @@
+name: Fresh database migrations
+
+# Sandbox copy of ale-backend's fresh-db job: number migrations as they will
+# be after merge, build an empty Postgres with real Rococo through
+# run_migrations.py, then list what ran. Also runs the ALE-1811 test suites.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fresh-db:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17.2-bookworm
+        env:
+          POSTGRES_USER: ale
+          POSTGRES_PASSWORD: disposable-test-only
+          POSTGRES_DB: ale_fresh
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U ale -d ale_fresh" --health-interval 5s
+          --health-timeout 5s --health-retries 12
+    env:
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: '5432'
+      POSTGRES_USER: ale
+      POSTGRES_PASSWORD: disposable-test-only
+      POSTGRES_DB: ale_fresh
+      PGPASSWORD: disposable-test-only
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install rococo==1.2.1 psycopg2-binary==2.9.11 python-dotenv
+      - name: Bootstrap db_version
+        run: psql -h 127.0.0.1 -U ale -d ale_fresh -v ON_ERROR_STOP=1 -f services/postgres/dbVersion.sql
+      - name: Number the migrations as they will be after the merge
+        run: |
+          result="$(python flask/scripts/rococo_migration_numbers.py repair)"
+          echo "$result"
+          case "$result" in *'"status": "ok"'*|*'"status": "renumbered"'*) ;; *) exit 1 ;; esac
+      - name: Run every migration on the empty database
+        working-directory: flask
+        run: python scripts/run_migrations.py
+      - name: What ran
+        run: |
+          ls flask/app/migrations
+          psql -h 127.0.0.1 -U ale -d ale_fresh -c "SELECT version FROM db_version" -c "\dt"
+      - name: ALE-1811 test suites
+        working-directory: flask
+        env:
+          ALE1811_PG_E2E: '1'
+        run: |
+          python -m unittest discover -s tests/unit -p 'test_*.py' -v
+          python -m unittest discover -s tests/integration -p 'test_ale_1811_renumber_postgres.py' -v

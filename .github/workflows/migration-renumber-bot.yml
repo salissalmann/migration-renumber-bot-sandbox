@@ -1,0 +1,78 @@
+name: Migration renumber bot
+
+# ALE-1811: migration numbers are given out when a PR merges, not when it is
+# written. After every push to main that touches migrations, the bot checks
+# the Rococo chain. If the PR that just merged used a number another PR took
+# first (or left a gap), the bot renames that PR's migrations to the next free
+# numbers, pushes one commit to main and comments on the PR. Open PRs are not
+# touched: each one is renumbered when it merges. See
+# docs/ALE-1811-migration-renumbering.md.
+#
+# Needs a GitHub App installed on this repo with Contents: write and
+# Pull requests: write, allowed to push to main, stored as secrets
+# MIGRATION_BOT_APP_ID and MIGRATION_BOT_PRIVATE_KEY. (A push made with the
+# default GITHUB_TOKEN does not trigger other workflows, so main's CI would
+# not run on the fixed commit.) Without the secrets the bot only warns.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'flask/app/migrations/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # One run at a time; a queued run starts from the newest main anyway.
+  group: migration-renumber-bot
+  cancel-in-progress: false
+
+jobs:
+  renumber:
+    name: Renumber merged migrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check the bot is configured
+        id: configured
+        env:
+          APP_ID: ${{ secrets.MIGRATION_BOT_APP_ID }}
+        run: |
+          if [ -z "$APP_ID" ]; then
+            echo "::warning::MIGRATION_BOT_APP_ID / MIGRATION_BOT_PRIVATE_KEY are not set; the renumber bot is disabled."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Get the bot token
+        if: steps.configured.outputs.enabled == 'true'
+        id: token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.MIGRATION_BOT_APP_ID }}
+          private-key: ${{ secrets.MIGRATION_BOT_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v4
+        if: steps.configured.outputs.enabled == 'true'
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ steps.token.outputs.token }}
+
+      - uses: actions/setup-python@v5
+        if: steps.configured.outputs.enabled == 'true'
+        with:
+          python-version: '3.11'
+
+      - name: Renumber the merged PR's migrations
+        if: steps.configured.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          BOT_SLUG: ${{ steps.token.outputs.app-slug }}
+        run: |
+          git config user.name "${BOT_SLUG}[bot]"
+          git config user.email "${BOT_SLUG}[bot]@users.noreply.github.com"
+          bash flask/scripts/migration_renumber_bot.sh

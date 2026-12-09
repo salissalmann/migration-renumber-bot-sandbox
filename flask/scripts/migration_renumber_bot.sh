@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# ALE-1811: the body of .github/workflows/migration-renumber-bot.yml.
+#
+# Runs after a push to main. If the merge left two migrations with the same
+# number (or a gap), renumbers the migrations of the PR(s) that just merged so
+# they follow main, pushes that one commit to main, and comments on each PR
+# that was renumbered. Open PRs are never touched.
+#
+# Needs: git checkout of the repo (full history) with push rights to main,
+# `gh` logged in (GH_TOKEN), GITHUB_REPOSITORY, python3.
+# Exit code: 0 when main is valid at the end, 1 when a person is needed.
+set -euo pipefail
+
+BRANCH="${BRANCH:-main}"
+DOCS="docs/ALE-1811-migration-renumbering.md"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+field() {  # field <json> <key>
+  python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get(sys.argv[2], ""))' "$1" "$2"
+}
+
+pr_for_commit() {  # the PR a merge commit came from (empty if none)
+  gh api "repos/$GITHUB_REPOSITORY/commits/$1/pulls" --jq '.[0].number // empty' 2>/dev/null || true
+}
+
+result="$(python3 "$here/rococo_migration_numbers.py" repair --push --branch "$BRANCH")"
+echo "$result"
+status="$(field "$result" status)"
+
+case "$status" in
+  ok)
+    echo "Migration chain on $BRANCH is valid; nothing to renumber."
+    ;;
+
+  renumbered)
+    bot_commit="$(git rev-parse HEAD)"
+    # One comment per merged PR, listing that PR's renamed files.
+    python3 - "$result" <<'PY' > "${RUNNER_TEMP:-/tmp}/ale1811-renamed.tsv"
+import json, sys
+for old, new, commit in json.loads(sys.argv[1])["renamed"]:
+    print(f"{commit}\t{old}\t{new}")
+PY
+    for commit in $(cut -f1 "${RUNNER_TEMP:-/tmp}/ale1811-renamed.tsv" | sort -u); do
+      lines="$(awk -F'\t' -v c="$commit" '$1 == c { printf "- `%s` → `%s`\n", $2, $3 }' "${RUNNER_TEMP:-/tmp}/ale1811-renamed.tsv")"
+      echo "::notice::renumbered (merge $commit):"$'\n'"$lines"
+      pr="$(pr_for_commit "$commit")"
+      [ -n "$pr" ] || { echo "::warning::no PR found for $commit"; continue; }
+      gh pr comment "$pr" --body "<!-- ale-1811-migration-renumber -->
+Another migration reached \`$BRANCH\` first, so I gave this PR's migrations the next numbers (commit $bot_commit):
+$lines
+
+Nothing to do in this PR. **If you ran these migrations on your local database**, roll them back *before* you pull \`$BRANCH\` (\`rococo-postgres rb\` once per migration, with this branch still checked out), then pull and restart. See $DOCS." >/dev/null
+    done
+    ;;
+
+  backout|invalid|push_rejected)
+    detail="$(field "$result" detail)"
+    echo "::error::Migration renumber bot needs a person ($status): $detail"
+    pr="$(pr_for_commit "$(git rev-parse "origin/$BRANCH")")"
+    if [ -n "$pr" ]; then
+      gh pr comment "$pr" --body "<!-- ale-1811-migration-renumber -->
+After this merge the migration chain on \`$BRANCH\` is broken and I could not fix it (**$status**):
+
+\`\`\`
+$detail
+\`\`\`
+
+Containers built from \`$BRANCH\` now refuse to migrate until this is fixed. See $DOCS." >/dev/null || true
+    fi
+    exit 1
+    ;;
+
+  *)
+    echo "::error::unexpected result: $result"
+    exit 1
+    ;;
+esac

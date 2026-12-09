@@ -1,0 +1,45 @@
+name: Check Migration Conflicts
+
+# ALE-1811: migration numbers are assigned when a PR merges (see
+# migration-renumber-bot.yml), so two open PRs using the same number is fine
+# and no longer fails here. This check fails only on what the bot cannot fix:
+#   * a malformed migration (no `revision` / `down_revision` 10-digit line,
+#     or a file name that disagrees with them);
+#   * a new file without a ticket in its name: two PRs adding the same
+#     `<rev>_<down>_migration.py` is a git conflict that blocks the merge;
+#   * a migration already on main that the PR edits, renames or deletes.
+# It prints the numbers the PR's migrations will get if it merged now.
+
+on:
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - reopened
+      - ready_for_review
+      - synchronize
+
+permissions:
+  contents: read
+
+jobs:
+  check-migration-conflicts:
+    # Same job name as before, in case it is a required status check.
+    name: Check migration revision pairs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      # The default pull_request checkout is main merged with the PR, so
+      # HEAD^1 is main as it is now.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Check migration files
+        run: python flask/scripts/rococo_migration_numbers.py check --base HEAD^1
