@@ -39,7 +39,7 @@ for old, new, commit in r["renamed"]:
     print(f"{commit}\t- `{old}` → `{new}`")
 for name, how, undo, commit in r["reverted"]:
     if how == "dropped":
-        print(f"{commit}\t- `{name}` was backed out. It never reached uat/prod2, so it is gone and the migrations after it moved up.")
+        print(f"{commit}\t- `{name}` was backed out. It never reached uat/prod2, so it was dropped (any later migrations moved up, listed here).")
     else:
         print(f"{commit}\t- `{name}` was backed out after it reached uat/prod2. Databases ran it, so it stays and `{undo}` undoes it on every database.")
 PY
