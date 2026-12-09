@@ -38,6 +38,8 @@ case "$status" in
       intro="Migrations on \`$BRANCH\` after this merge (no file needed renaming):"
     fi
     python3 -c 'import json,sys; [print("::warning::" + w) for w in json.loads(sys.argv[1]).get("warnings", [])]' "$result"
+    alerts="$(python3 -c 'import json,sys; print("\n".join(json.loads(sys.argv[1]).get("alerts", [])))' "$result")"
+    [ -z "$alerts" ] || while IFS= read -r a; do echo "::error::$a"; done <<< "$alerts"
     # One comment per merged PR: its renumbered files and the migrations it backed out.
     lines_file="${RUNNER_TEMP:-/tmp}/ale1811-lines.tsv"
     python3 - "$result" <<'PY' > "$lines_file"
@@ -46,10 +48,9 @@ r = json.loads(sys.argv[1])
 for old, new, commit in r["renamed"]:
     print(f"{commit}\t- `{old}` → `{new}`")
 for name, how, undo, commit in r["reverted"]:
-    if how == "dropped":
-        print(f"{commit}\t- `{name}` was backed out. It never reached uat/prod2, so it was dropped (any later migrations moved up, listed here).")
-    else:
-        print(f"{commit}\t- `{name}` was backed out after it reached uat/prod2. Databases ran it, so it stays and `{undo}` undoes it on every database.")
+    print(f"{commit}\t- `{name}` was backed out. Databases (QA at least) already ran it, so it stays and `{undo}` undoes it on every database.")
+for alert in r.get("alerts", []):
+    print(f"\t- **Needs a person:** {alert}")
 PY
     if [ ! -s "$lines_file" ]; then
       echo "Migration chain on $BRANCH is valid; nothing to do."
@@ -77,6 +78,8 @@ $lines
 
 Nothing to do in this PR. **If you ran these migrations on your local database**, roll them back *before* you pull \`$BRANCH\` (\`rococo-postgres rb\` once per migration, with this branch still checked out), then pull and restart. See $DOCS." >/dev/null
     done
+    # A renamed migration already ran on a deployment: pushed (main stays one chain), but a person must act.
+    [ -z "$alerts" ] || exit 1
     ;;
 
   backout|invalid|push_rejected)

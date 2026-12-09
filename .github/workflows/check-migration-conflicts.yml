@@ -8,15 +8,17 @@ name: Check Migration Conflicts
 #   * a new file without a ticket in its name: two PRs adding the same
 #     `<rev>_<down>_migration.py` is a git conflict that blocks the merge;
 #   * a migration already on main that the PR edits or renames.
+#   * a migration the bot would renumber although uat/prod2 already ran it
+#     under its current number (GitHub's deployment records);
+#   * on PRs into other branches (Release-*, hotfix): a broken chain, or a
+#     migration that is not on main yet under the same name.
 # Deleting a merged migration is a revert: allowed, handled by the bot.
 # It prints the numbers the PR's migrations will get if it merged now.
 
 on:
+  # Every base: main (lenient, the bot numbers at merge) and release/hotfix
+  # branches (strict, their migrations must already be on main).
   pull_request:
-    branches:
-      - main
-      - uat
-      - prod2
     types:
       - opened
       - reopened
@@ -25,6 +27,7 @@ on:
 
 permissions:
   contents: read
+  deployments: read
 
 jobs:
   check-migration-conflicts:
@@ -45,13 +48,16 @@ jobs:
           python-version: '3.11'
 
       - name: Check migration files
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # Deployed branches: a migration this PR backs out is undone (not
-          # dropped) if it already reached one of them.
-          for b in uat prod2; do git fetch -q --depth=1 origin "+refs/heads/$b:refs/remotes/origin/$b" || true; done
+          # What uat/prod2 ran (deployment records): a PR that would renumber one of those fails.
+          export MIGRATION_DEPLOYED="$(bash flask/scripts/deployed_commits.sh)"
           if [ "${{ github.base_ref }}" = main ]; then
             python flask/scripts/rococo_migration_numbers.py check --base HEAD^1
           else
-            # No bot on deployed branches: the result of this merge must already be one chain.
-            python flask/scripts/rococo_migration_numbers.py check --strict
+            # A release/hotfix branch: no bot there, so the merge must already be one chain,
+            # and a migration must reach main first, under the same name.
+            git fetch -q --depth=1 origin "+refs/heads/main:refs/remotes/origin/main"
+            python flask/scripts/rococo_migration_numbers.py check --strict --base HEAD^1 --require-on origin/main
           fi
