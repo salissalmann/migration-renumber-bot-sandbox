@@ -46,5 +46,5 @@ jobs:
         run: |
           # Deployed branches: a migration this PR backs out is undone (not
           # dropped) if it already reached one of them.
-          git fetch -q --depth=1 origin uat prod2 || true
+          for b in uat prod2; do git fetch -q --depth=1 origin "+refs/heads/$b:refs/remotes/origin/$b" || true; done
           python flask/scripts/rococo_migration_numbers.py check --base HEAD^1
