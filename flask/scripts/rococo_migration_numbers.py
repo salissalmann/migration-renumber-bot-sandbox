@@ -98,6 +98,9 @@ def parse_migration(name: str, source: str) -> Migration:
             m.error = f'needs exactly one line {key} = "<10-digit number>"'
             return m
     m.revision, m.down_revision = values["revision"][0], values["down_revision"][0]
+    if int(m.revision) <= int(m.down_revision):
+        m.error = f"revision {m.revision} must be greater than down_revision {m.down_revision}"
+        return m
     match = FILE_RE.match(name)
     if not match:
         m.error = "file name must be <revision>_<down_revision>_<name>.py"

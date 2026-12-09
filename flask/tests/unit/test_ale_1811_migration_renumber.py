@@ -605,6 +605,13 @@ class HelperTests(unittest.TestCase):
         out = numbers._replace_quoted(src, {"0000000007": "0000000008", "0000000008": "0000000009"})
         self.assertEqual(out, 'a = "0000000008"\nb = "0000000009"\n')
 
+    def test_revision_must_be_greater_than_down_revision(self):
+        # Found on the GitHub sandbox: a file with revision == down_revision
+        # passed the PR check, then could not be renumbered.
+        for rev, down in ((0, 0), (5, 5), (4, 6)):
+            m = numbers.parse_migration(f"{n(rev)}_{n(down)}_x_migration.py", migration_source(rev, down))
+            self.assertIn("must be greater", m.error)
+
     def test_bom_file_parses(self):
         m = numbers.parse_migration(fname(2, 1), "﻿" + migration_source(2, 1))
         self.assertEqual((m.revision, m.down_revision, m.error), (n(2), n(1), ""))
