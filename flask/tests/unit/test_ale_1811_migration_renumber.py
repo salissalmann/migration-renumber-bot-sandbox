@@ -655,7 +655,7 @@ class MoreScenarioTests(unittest.TestCase):
         self.sb.promote_to_uat()  # uat ends at 7 (a)
         # main moves on: O takes 8, not deployed
         self.sb.open_pr("pr-o", {f"{n(8)}_{n(7)}_o.py": migration_source(8, 7)})
-        self.sb.merge("pr-o")
+        merged_o = self.sb.merge("pr-o")
         self.sb.bot()
         # hotfix H goes straight to uat as 8
         hot = self.sb.open_pr("hotfix-h", {f"{n(8)}_{n(7)}_h.py": migration_source(8, 7)}, base="origin/uat")
@@ -666,7 +666,7 @@ class MoreScenarioTests(unittest.TestCase):
         self.assertIn(f"{n(8)}_{n(7)}_h.py", out.stderr)
         # a main merge meanwhile: bot works and warns
         self.sb.open_pr("pr-p", {f"{n(9)}_{n(8)}_p.py": migration_source(9, 8)})
-        self.sb.merge("pr-p")
+        merged_p = self.sb.merge("pr-p")
         result = self.sb.bot()
         self.assertTrue(any("hotfix" in w for w in result["warnings"]), result)
         # promoting main to uat now would clash: the uat PR check refuses
@@ -685,6 +685,8 @@ class MoreScenarioTests(unittest.TestCase):
                                                    f"{n(9)}_{n(8)}_o.py", f"{n(10)}_{n(9)}_p.py"])
         self.assertEqual(self.sb.main_chain_problems(), [])
         self.assertEqual(result["warnings"], [])
+        # O and P merged before the bot's start: each move names the merge that added it, so its PR is told
+        self.assertEqual(sorted(c for _, _, c in result["renamed"]), sorted([merged_o, merged_p]))
 
     def test_uat_and_prod2_disagree_stops_the_bot(self):
         self.sb.promote_to_uat()
