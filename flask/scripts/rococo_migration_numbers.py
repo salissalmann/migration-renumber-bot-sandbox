@@ -72,7 +72,7 @@ FILE_RE = re.compile(r"^(\d{10})_(\d{10})_([A-Za-z0-9_]+)\.py$")
 NUMBER_RE = re.compile(r"^\d{10}$")
 ROOT_PARENT = "0000000000"
 COMMIT_MESSAGE = "chore(migrations): renumber migrations to follow main"
-KEEP_MESSAGE = "chore(migrations): keep backed-out migrations a deployment ran"
+KEEP_MESSAGE = "chore(migrations): keep backed-out migrations (needs a person)"
 DEPLOYED_VAR = "MIGRATION_DEPLOYED"  # "env=sha env=sha", from GitHub's deployment records
 STATE_TAG = "migration-bot/checked"
 
