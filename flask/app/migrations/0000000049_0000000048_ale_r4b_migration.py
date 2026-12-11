@@ -1,5 +1,5 @@
-revision = "0000000048"
-down_revision = "0000000047"
+revision = "0000000049"
+down_revision = "0000000048"
 
 
 def upgrade(migration):
