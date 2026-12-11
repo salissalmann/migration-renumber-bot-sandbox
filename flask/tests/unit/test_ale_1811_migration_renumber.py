@@ -961,6 +961,9 @@ class BotScriptTests(unittest.TestCase):
         self.assertIn("::error::", result.stdout)
         self.assertIn(f"**Needs a person:** {n(7)}_{n(6)}_a.py was backed out", comments[14])
         self.assertIn("the bot changed no schema", comments[14])
+        self.assertNotIn("roll them back", comments[14])  # nothing changed for local databases
+        self.assertEqual(run(self.sb.origin, "git", "log", "-1", "--format=%s", "main").stdout.strip(),
+                         numbers.KEEP_MESSAGE)
         self.assertEqual(comments[14].count("Needs a person:"), 1)  # not repeated
         self.assertNotIn("_revert_", comments[14])  # no undo migration
         self.assertNotIn("→", comments[14])  # nothing merged moves
@@ -975,6 +978,7 @@ class BotScriptTests(unittest.TestCase):
         self.assertIn(f"`{n(7)}_{n(6)}_a.py` was backed out. It never ran on qa, uat or prod2, so it stays removed",
                       comments[15])
         self.assertIn("Nothing to do in this PR", comments[15])
+        self.assertIn("roll them back", comments[15])
         self.assertNotIn(f"{n(7)}_{n(6)}_a.py", self.sb.main_files())
 
     def test_revert_of_a_migration_qa_ran_fails_loudly_and_names_qa(self):
