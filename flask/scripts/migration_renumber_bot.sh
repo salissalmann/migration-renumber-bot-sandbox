@@ -81,13 +81,17 @@ PY
     done < <(cut -f1 "$lines_file" | awk '!seen[$0]++')
     for pr in $(cut -f1 "$by_pr" | awk '!seen[$0]++'); do
       lines="$(awk -F'\t' -v p="$pr" '$1 == p { print $2 }' "$by_pr")"
+      rollback=""  # only renamed or removed migrations change anything on a local database
+      case "$lines" in *"→"*|*"stays removed"*)
+        rollback=" **If you ran these migrations on your local database**, roll them back *before* you pull \`$BRANCH\` (\`rococo-postgres rb\` once per migration, with this branch still checked out), then pull and restart." ;;
+      esac
       echo "::notice::migrations fixed (PR $pr):"$'\n'"$lines"
       [ "$pr" != "none" ] || continue
       gh pr comment "$pr" --body "<!-- ale-1811-migration-renumber -->
 $intro
 $lines
 
-$footer **If you ran these migrations on your local database**, roll them back *before* you pull \`$BRANCH\` (\`rococo-postgres rb\` once per migration, with this branch still checked out), then pull and restart. See $DOCS." >/dev/null
+$footer$rollback See $DOCS." >/dev/null
     done
     # A renamed or backed-out migration that ran on a deployment: main stays one chain, but a person must act.
     [ -z "$alerts" ] || exit 1

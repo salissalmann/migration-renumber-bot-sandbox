@@ -72,6 +72,7 @@ FILE_RE = re.compile(r"^(\d{10})_(\d{10})_([A-Za-z0-9_]+)\.py$")
 NUMBER_RE = re.compile(r"^\d{10}$")
 ROOT_PARENT = "0000000000"
 COMMIT_MESSAGE = "chore(migrations): renumber migrations to follow main"
+KEEP_MESSAGE = "chore(migrations): keep backed-out migrations a deployment ran"
 DEPLOYED_VAR = "MIGRATION_DEPLOYED"  # "env=sha env=sha", from GitHub's deployment records
 STATE_TAG = "migration-bot/checked"
 
@@ -513,7 +514,8 @@ def repair(repo: Path, ref: str = "HEAD", commit: bool = False, base: str = None
             lines += [f"{name} backed out: kept (needs a person)" for name, how, _, _ in result["reverted"]
                       if how == "kept"]
             if git(repo, "status", "--porcelain", "--", MIGRATIONS_PATH).stdout.strip():
-                git(repo, "commit", "-q", "-m", COMMIT_MESSAGE, "-m", "\n".join(lines))
+                title = COMMIT_MESSAGE if result["renamed"] else KEEP_MESSAGE
+                git(repo, "commit", "-q", "-m", title, "-m", "\n".join(lines))
     return result
 
 
