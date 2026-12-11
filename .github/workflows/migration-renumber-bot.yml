@@ -2,14 +2,16 @@ name: Migration renumber bot
 
 # ALE-1811: migration numbers are given out when a PR merges, not when it is
 # written. After every push to main that touches migrations, the bot checks
-# the Rococo chain. If the PR that just merged used a number another PR took
-# first (or left a gap), the bot renames that PR's migrations to the next free
-# numbers, pushes one commit to main and comments on the PR. Open PRs are not
-# touched: each one is renumbered when it merges. A merged migration is never
-# renamed or deleted (QA runs main): a backed-out one is kept and undone by a
-# new migration. The bot remembers the last main commit it checked in the tag
+# the Rococo chain. If the PR that just merged has migrations that do not link
+# onto the end of main's chain (a number another PR took first, a wrong
+# previous number), the bot renames that PR's migrations to the next numbers,
+# pushes one commit to main and comments on the PR. Open PRs are not touched:
+# each one is renumbered when it merges. A merged migration is never renamed.
+# A backed-out one that never ran on qa/uat/prod2 stays removed; otherwise the
+# file is put back and a person is asked to write the undo (ALE-1850: the bot
+# never writes one). The bot remembers the last main commit it checked in the tag
 # migration-bot/checked. After every "Deploy Backend" run it also checks that
-# what uat/prod2 run (GitHub's deployment records) is on main, so a hotfix
+# what qa/uat/prod2 run (GitHub's deployment records) is on main, so a hotfix
 # migration that skipped main is caught. See docs/ALE-1811-migration-renumbering.md.
 #
 # Needs a GitHub App installed on this repo with Contents: write and
@@ -75,7 +77,7 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Read what uat/prod2 run (deployment records)
+      - name: Read what qa/uat/prod2 run (deployment records)
         if: steps.configured.outputs.enabled == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
