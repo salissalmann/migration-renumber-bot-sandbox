@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # ALE-1811: the body of .github/workflows/migration-renumber-bot.yml.
 #
-# Runs after a push to main. If the merge left two migrations with the same
-# number (or a gap), renumbers the migrations of the PR(s) that just merged so
-# they follow main, pushes that one commit to main, and comments on each PR
-# that was renumbered. Open PRs are never touched.
+# Runs after a push to main. If the merge left migrations that do not follow
+# main's chain, renumbers the migrations of the PR(s) that just merged, pushes
+# that one commit to main, and comments on each PR that was renumbered. Open
+# PRs are never touched. A backed-out migration that ran on a deployment (or
+# that others follow) is put back unchanged and flagged for a person; the bot
+# never writes a migration that undoes one (ALE-1850).
 #
 # Needs: git checkout of the repo (full history) with push rights to main,
 # `gh` logged in (GH_TOKEN), GITHUB_REPOSITORY, python3.
@@ -32,7 +34,7 @@ case "$status" in
     # HEAD is the bot's commit when it changed files; otherwise the merge itself (nothing to rename).
     if [ "$(git log -1 --format=%an HEAD)" = "$(git config user.name)" ]; then
       bot_commit="$(git rev-parse HEAD)"; merged="$(git rev-parse HEAD^1)"
-      intro="I fixed the migration numbers on \`$BRANCH\` after this merge (commit $bot_commit):"
+      intro="I fixed the migration files on \`$BRANCH\` after this merge (commit $bot_commit):"
     else
       bot_commit=""; merged="$(git rev-parse HEAD)"
       intro="Migrations on \`$BRANCH\` after this merge (no file needed renaming):"
@@ -47,10 +49,17 @@ import json, sys
 r = json.loads(sys.argv[1])
 for old, new, commit in r["renamed"]:
     print(f"{commit}\t- `{old}` → `{new}`")
-for name, how, undo, commit in r["reverted"]:
-    print(f"{commit}\t- `{name}` was backed out. Databases (QA at least) already ran it, so it stays and `{undo}` undoes it on every database.")
+kept = []
+for name, how, where, commit in r["reverted"]:
+    if how == "removed":
+        print(f"{commit}\t- `{name}` was backed out. It never ran on qa, uat or prod2, so it stays removed.")
+    else:
+        kept.append(f"{name} was backed out")
+        alert = next((a for a in r.get("alerts", []) if a.startswith(f"{name} was backed out")), "")
+        print(f"{commit}\t- **Needs a person:** {alert}.")
 for alert in r.get("alerts", []):
-    print(f"\t- **Needs a person:** {alert}")
+    if not alert.startswith(tuple(kept)) or not kept:
+        print(f"\t- **Needs a person:** {alert}")
 PY
     if [ ! -s "$lines_file" ]; then
       echo "Migration chain on $BRANCH is valid; nothing to do."
@@ -58,6 +67,8 @@ PY
     fi
     # Commit -> PR (a rebase merge brings several commits of one PR), then one comment per PR.
     # A commit with no PR (a direct push, a bot commit) is reported on the PR that triggered this run.
+    footer="Nothing to do in this PR."
+    [ -z "$alerts" ] || footer="Someone has to act on the lines marked **Needs a person**; the bot changed no schema."
     by_pr="${RUNNER_TEMP:-/tmp}/ale1811-by-pr.tsv"
     : > "$by_pr"
     trigger_pr="$(pr_for_commit "$merged")"
@@ -76,9 +87,9 @@ PY
 $intro
 $lines
 
-Nothing to do in this PR. **If you ran these migrations on your local database**, roll them back *before* you pull \`$BRANCH\` (\`rococo-postgres rb\` once per migration, with this branch still checked out), then pull and restart. See $DOCS." >/dev/null
+$footer **If you ran these migrations on your local database**, roll them back *before* you pull \`$BRANCH\` (\`rococo-postgres rb\` once per migration, with this branch still checked out), then pull and restart. See $DOCS." >/dev/null
     done
-    # A renamed migration already ran on a deployment: pushed (main stays one chain), but a person must act.
+    # A renamed or backed-out migration that ran on a deployment: main stays one chain, but a person must act.
     [ -z "$alerts" ] || exit 1
     ;;
 

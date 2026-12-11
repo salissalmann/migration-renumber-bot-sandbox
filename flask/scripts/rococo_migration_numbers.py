@@ -28,20 +28,25 @@ Commands (run from the repository root or anywhere inside it):
                      changes: CI on a PR uses that to test the PR exactly as
                      it will be numbered after the merge.
 
-Merged means live. QA is deployed from main many times a day and uat/prod2
-from release branches cut from main, so a migration on main has run on some
-database. The bot never renames or deletes one; it only numbers the
-migrations of the PR that was just merged.
+Merged migrations keep their names. qa, uat and prod2 are deployed by hand
+(from main, Release-* or hotfix branches) and developers run main locally, so
+a migration on main may have run somewhere. The bot never renames one; it
+only numbers the migrations of the PR that was just merged.
 
-Reverts. A migration that was on main and is gone (a PR was backed out): its
-file is put back and a new migration is added at the end that runs its
-downgrade, so fresh and existing databases end with the same schema. The bot
-keeps the last main commit it checked in the tag `migration-bot/checked`, so
-it also sees the newest migration being reverted (the chain still looks valid
-then).
+Reverts (ALE-1850). The bot never writes a migration that undoes another one
+and never runs a downgrade. A migration that was on main and is gone (a PR
+was backed out) is handled like this:
+  * it never ran on a deployment (qa/uat/prod2) and no merged migration
+    follows it: it stays removed (developers roll it back locally);
+  * otherwise its file is put back unchanged, so the chain stays whole, and
+    the bot raises an alert naming where it ran: a person decides whether to
+    write a migration that undoes it.
+The bot keeps the last main commit it checked in the tag
+`migration-bot/checked`, so it also sees the newest migration being reverted
+(the chain still looks valid then).
 
 Deployments. The workflow passes the commits GitHub recorded as deployed
-(Deployments API, environments uat/prod2 by default) in MIGRATION_DEPLOYED
+(Deployments API, environments qa/uat/prod2 by default) in MIGRATION_DEPLOYED
 as "env=sha env=sha". `check-deployed` fails when one of those has a
 migration main lacks (a hotfix migration that skipped main), and the PR
 check fails a PR that would renumber a migration that already ran there.
@@ -245,8 +250,7 @@ def merged_changes(merged: list, current: list) -> tuple:
                 problems.append(f"{old.name} is already on main and was renamed to {added_ids[identity(old)]}; "
                                 "merged migrations keep their names")
             else:
-                notes.append(f"{old.name} is backed out by this PR; at merge the bot drops it if it never "
-                             "reached uat/prod2, otherwise keeps it and adds a migration that undoes it")
+                notes.append(f"{old.name} is backed out by this PR")
         elif new.source != old.source:
             problems.append(f"{old.name} is already on main and was changed; write a new migration instead")
     return problems, notes
@@ -266,65 +270,14 @@ def renumber_source(source: str, old: Migration, revision: str, down_revision: s
     return _replace_quoted(source, {old.revision: revision, old.down_revision: down_revision})
 
 
-def undo_source(original: Migration, revision: str, down_revision: str) -> str:
-    """A migration that undoes `original` (runs its downgrade going up, its upgrade going down)."""
-    return UNDO_TEMPLATE.format(name=original.name, revision=revision, down_revision=down_revision)
-
-
-UNDO_TEMPLATE = '''"""Undo {name}: it was backed out of main after it was deployed.
-
-Added by the migration renumber bot (ALE-1811). Databases that ran the
-original get its downgrade here; a fresh database runs the original and then
-this, so both end with the same schema.
-"""
-import importlib.util
-from pathlib import Path
-
-revision = "{revision}"
-down_revision = "{down_revision}"
-ORIGINAL = "{name}"
-
-
-class _WithoutVersion:
-    """The migration object, except that version updates are left to this file."""
-
-    def __init__(self, migration):
-        self._migration = migration
-
-    def update_version_table(self, *args, **kwargs):
-        pass
-
-    def __getattr__(self, name):
-        return getattr(self._migration, name)
-
-
-def _original():
-    path = Path(__file__).with_name(ORIGINAL)
-    spec = importlib.util.spec_from_file_location("undo_of_" + ORIGINAL[:-3], path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def upgrade(migration):
-    _original().downgrade(_WithoutVersion(migration))
-    migration.update_version_table(version=revision)
-
-
-def downgrade(migration):
-    _original().upgrade(_WithoutVersion(migration))
-    migration.update_version_table(version=down_revision)
-'''
-
-
 @dataclass
 class Plan:
     deletes: list = field(default_factory=list)   # file names to remove
     writes: list = field(default_factory=list)    # (file name, source)
     renamed: list = field(default_factory=list)   # (old name, new name)
-    reverted: list = field(default_factory=list)  # (name, "undone", undo file name)
+    reverted: list = field(default_factory=list)  # (name, "removed" | "kept", where it ran or "")
     warnings: list = field(default_factory=list)
-    alerts: list = field(default_factory=list)    # renamed migrations that already ran on a deployment
+    alerts: list = field(default_factory=list)    # needs a person: a deployed migration renamed or backed out
 
     def __bool__(self):
         return bool(self.deletes or self.writes)
@@ -338,12 +291,14 @@ def plan_repair(start: list, current: list, order: dict = None, live: dict = Non
                 allow_revert: bool = True) -> Plan:
     """What makes `current` one valid chain again, given that `start` was the last valid one.
 
-    Everything in `start` is merged, so it has run somewhere: it keeps its name
-    and place. Files added since are numbered after it, in `order` (the merge
-    they arrived in), then by their own revision. A merged file that is gone
-    (a revert) is put back and undone by a new migration at the end.
-    `live` ({name: (environment, Migration)}) is what deployments ran: a new
-    file renamed while it already ran there under its old name is an alert.
+    Everything in `start` is merged: it keeps its name and place. Files added
+    since are numbered after it, in `order` (the merge they arrived in), then
+    by their own revision. `live` ({name: (environments, Migration)}) is what
+    deployments ran. A merged file that is gone (a revert) stays removed if no
+    deployment ran it and no merged migration follows it; otherwise it is put
+    back unchanged and an alert asks a person to decide how to undo it. A new
+    file renamed while a deployment already ran it under its old name is an
+    alert too. Nothing here writes a migration of its own.
     """
     if chain_problems(start):
         raise MigrationError("the starting chain is not valid")
@@ -380,16 +335,29 @@ def plan_repair(start: list, current: list, order: dict = None, live: dict = Non
     if edited:
         plan.warnings.append(f"merged migrations were edited (kept in place; databases that already ran "
                              f"them do not see the edit): {', '.join(edited)}")
-    plan.writes += [(m.name, m.source) for m in gone]  # databases ran them: they stay
+    # From the newest end: gone files nothing ran and nothing follows can stay removed.
+    gone_names = {m.name for m in gone}
+    removed, tail = set(), True
+    for m in reversed(start_chain):
+        if m.name in gone_names and tail and m.name not in live:
+            removed.add(m.name)
+        else:
+            tail = False
+    for m in reversed(gone):  # newest first, like rolling back
+        if m.name in removed:
+            plan.reverted.append((m.name, "removed", ""))
+            continue
+        plan.writes.append((m.name, m.source))  # put back unchanged
+        ran = live.get(m.name)
+        plan.reverted.append((m.name, "kept", ran[0] if ran else ""))
+        why = (f"it already ran on {ran[0]}" if ran
+               else "migrations merged after it depend on its place in the chain")
+        plan.alerts.append(f"{m.name} was backed out, but {why}, so the file is kept and its schema change "
+                           "stays. If the change must go, write a new migration that undoes it")
+    start_chain = [m for m in start_chain if m.name not in removed]
     head = ROOT_PARENT
     for m in start_chain:  # merged: stays; only a file renamed back by hand (a reverted bot commit) moves
         head = m.revision if m.down_revision == head and not m.error else _renumber_into(plan, m, head)
-    for m in reversed(gone):  # newest first, like rolling back
-        revision = _next(head)
-        name = f"{revision}_{head}_revert_{m.suffix}.py"
-        plan.writes.append((name, undo_source(m, revision, head)))
-        plan.reverted.append((m.name, "undone", name))
-        head = revision
     for m in new:
         if m.down_revision == head and not m.error:
             head = m.revision  # already in place
@@ -466,16 +434,18 @@ def _ref_exists(repo: Path, ref: str) -> bool:
 
 
 def deployed_migrations(repo: Path) -> tuple:
-    """({name: (environment, Migration)}, warnings) for the deployed commits in MIGRATION_DEPLOYED."""
-    live, warnings = {}, []
+    """({name: ("qa, uat", Migration)}, warnings) for the deployed commits in MIGRATION_DEPLOYED."""
+    found, warnings = {}, []
     for entry in os.environ.get(DEPLOYED_VAR, "").split():
         environment, _, sha = entry.partition("=")
         if not sha or not _ref_exists(repo, sha):
             warnings.append(f"deployed commit {sha[:12] or '?'} ({environment}) is not in this clone; skipped")
             continue
         for m in load_ref(repo, sha):
-            live.setdefault(m.name, (environment, m))
-    return live, warnings
+            environments, _ = found.setdefault(m.name, ([], m))
+            if environment not in environments:
+                environments.append(environment)
+    return {name: (", ".join(envs), m) for name, (envs, m) in found.items()}, warnings
 
 
 def _added_in(repo: Path, ref: str, name: str) -> str:
@@ -528,11 +498,11 @@ def repair(repo: Path, ref: str = "HEAD", commit: bool = False, base: str = None
         for name, data in snapshot.items():
             (directory / name).write_bytes(data)
         return dict(result, status="invalid", detail="\n".join(problems))
-    revert_commit = left_in.get(plan.reverted[0][0], "") if plan.reverted else ""
+    revert_commit = next((left_in[name] for name, _, _ in plan.reverted if name in left_in), "")
     result["renamed"] = [[old, new, arrived_in.get(old) or revert_commit or arrived_in.get(new)
                           or _added_in(repo, ref, old)]
                          for old, new in plan.renamed]
-    result["reverted"] = [[name, how, undo, left_in.get(name, "")] for name, how, undo in plan.reverted]
+    result["reverted"] = [[name, how, where, left_in.get(name, "")] for name, how, where in plan.reverted]
     result["warnings"] = live_warnings + plan.warnings
     result["alerts"] = plan.alerts
     if plan:
@@ -540,8 +510,10 @@ def repair(repo: Path, ref: str = "HEAD", commit: bool = False, base: str = None
         if commit:
             git(repo, "add", "-A", MIGRATIONS_PATH)
             lines = [f"{old} -> {new}" for old, new, _ in result["renamed"]]
-            lines += [f"{name} backed out: undone by {undo}" for name, how, undo, _ in result["reverted"]]
-            git(repo, "commit", "-q", "-m", COMMIT_MESSAGE, "-m", "\n".join(lines))
+            lines += [f"{name} backed out: kept (needs a person)" for name, how, _, _ in result["reverted"]
+                      if how == "kept"]
+            if git(repo, "status", "--porcelain", "--", MIGRATIONS_PATH).stdout.strip():
+                git(repo, "commit", "-q", "-m", COMMIT_MESSAGE, "-m", "\n".join(lines))
     return result
 
 
@@ -648,17 +620,23 @@ def check(repo: Path, base: str = None, strict: bool = False, require_on: str = 
                 except MigrationError as exc:
                     problems.append(str(exc))
                 else:
-                    notes += [f"{old} will become {new} when this PR merges" for old, new in plan.renamed]
-                    notes += [f"{undo} will be added to undo {name}" for name, how, undo in plan.reverted if undo]
+                    notes += [f"{old} will become {new} when this PR merges (automatic, nothing to do)"
+                              for old, new in plan.renamed]
+                    notes += [f"{name} never ran on qa/uat/prod2, so it stays removed at merge (roll it back on "
+                              "your local database first)" for name, how, _ in plan.reverted if how == "removed"]
                     notes += plan.warnings
-                    problems += plan.alerts
+                    # Backing out a deployed migration is allowed (a revert may be urgent): the bot keeps
+                    # the file at merge and asks a person to write the undo. Renaming one is not.
+                    kept = tuple(f"{name} was backed out" for name, how, _ in plan.reverted if how == "kept")
+                    notes += [a for a in plan.alerts if a.startswith(kept)]
+                    problems += [a for a in plan.alerts if not kept or not a.startswith(kept)]
     if problems:
         print("[migrations] Migration files need fixing:", file=sys.stderr)
         for problem in problems:
             print(f"[migrations]   - {problem}", file=sys.stderr)
         return 1
     for note in notes:
-        print(f"[migrations] Note: {note} (automatic, nothing to do).")
+        print(f"[migrations] Note: {note}.")
     print("[migrations] OK")
     return 0
 

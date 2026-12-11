@@ -422,42 +422,90 @@ class RenumberAtMergeTests(unittest.TestCase):
         self.assertEqual(self.sb.bot()["status"], "ok")
         return merge_a, merge_b
 
-    def test_revert_of_a_middle_migration_is_undone_by_a_new_migration(self):
-        # Merged means live (QA runs main): nothing is dropped and nothing moves.
+    def assertNoUndoFiles(self):
+        self.assertFalse([f for f in self.sb.main_files() if "_revert_" in f])
+
+    def test_revert_of_a_middle_migration_keeps_the_file_and_needs_a_person(self):
+        # ALE-1850: b follows a, so a's file is put back unchanged; no undo migration is written.
         merge_a, _ = self._merge_a_then_b()
         revert = self.sb.revert(merge_a)
         result = self.sb.bot()
-        self.assertEqual(result["status"], "renumbered")
-        self.assertEqual(result["reverted"][0][3], revert)
-        undo = f"{n(9)}_{n(8)}_revert_a.py"
-        self.assertEqual(result["reverted"][0][:3], [f"{n(7)}_{n(6)}_a.py", "undone", undo])
+        self.assertEqual(result["status"], "renumbered")  # the file was put back
+        self.assertEqual(result["reverted"], [[f"{n(7)}_{n(6)}_a.py", "kept", "", revert]])
         self.assertEqual(result["renamed"], [])
-        self.assertEqual(self.sb.main_files(), SEED + [f"{n(7)}_{n(6)}_a.py", f"{n(8)}_{n(7)}_b.py", undo])
-        src = self.sb.main_source(undo)
-        self.assertIn(f'ORIGINAL = "{n(7)}_{n(6)}_a.py"', src)
-        self.assertIn(f'revision = "{n(9)}"', src)
+        self.assertEqual(len(result["alerts"]), 1, result)
+        self.assertIn("migrations merged after it", result["alerts"][0])
+        self.assertIn("write a new migration that undoes it", result["alerts"][0])
+        self.assertEqual(self.sb.main_files(), SEED + [f"{n(7)}_{n(6)}_a.py", f"{n(8)}_{n(7)}_b.py"])
+        self.assertEqual(self.sb.main_source(f"{n(7)}_{n(6)}_a.py"), migration_source(7, 6))
+        self.assertNoUndoFiles()
         self.assertEqual(self.sb.main_chain_problems(), [])
 
-    def test_revert_of_the_newest_migration_is_undone(self):
+    def test_revert_of_the_newest_migration_nothing_ran_stays_removed(self):
         _, merge_b = self._merge_a_then_b()
-        self.sb.revert(merge_b)
+        before = self.sb.revert(merge_b)
         self.assertEqual(self.sb.main_chain_problems(), [])  # looks fine; the bot's tag shows the revert
         result = self.sb.bot()
-        self.assertEqual(result["status"], "renumbered")
-        self.assertEqual(result["reverted"][0][:3], [f"{n(8)}_{n(7)}_b.py", "undone", f"{n(9)}_{n(8)}_revert_b.py"])
-        self.assertIn(f"{n(8)}_{n(7)}_b.py", self.sb.main_files())
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["reverted"], [[f"{n(8)}_{n(7)}_b.py", "removed", "", before]])
+        self.assertEqual(result["alerts"], [])
+        self.assertNotIn(f"{n(8)}_{n(7)}_b.py", self.sb.main_files())
+        self.assertEqual(self.sb.main_sha(), before)  # no bot commit
+        self.assertNoUndoFiles()
 
-    def test_revert_of_two_migrations_undoes_newest_first(self):
+    def test_revert_of_a_migration_qa_ran_keeps_it_and_names_qa(self):
+        _, merge_b = self._merge_a_then_b()
+        self.sb.deploy("qa")  # qa ran b
+        self.sb.revert(merge_b)
+        result = self.sb.bot()
+        self.assertEqual(result["reverted"][0][:3], [f"{n(8)}_{n(7)}_b.py", "kept", "qa"])
+        self.assertIn("already ran on qa", result["alerts"][0])
+        self.assertIn(f"{n(8)}_{n(7)}_b.py", self.sb.main_files())
+        self.assertNoUndoFiles()
+        self.assertEqual(self.sb.main_chain_problems(), [])
+
+    def test_revert_names_every_environment_that_ran_it(self):
+        _, merge_b = self._merge_a_then_b()
+        self.sb.deploy("qa")
+        self.sb.deploy("uat")
+        self.sb.revert(merge_b)
+        result = self.sb.bot()
+        self.assertEqual(result["reverted"][0][2], "qa, uat")
+        self.assertIn("already ran on qa, uat", result["alerts"][0])
+
+    def test_revert_of_two_migrations_nothing_ran_both_stay_removed(self):
         self.sb.open_pr("pr-a", {f"{n(7)}_{n(6)}_a1.py": migration_source(7, 6),
                                  f"{n(8)}_{n(7)}_a2.py": migration_source(8, 7)})
         merge_a = self.sb.merge("pr-a")
         self.sb.bot()
         self.sb.revert(merge_a)
         result = self.sb.bot()
-        self.assertEqual([r[:3] for r in result["reverted"]], [
-            [f"{n(8)}_{n(7)}_a2.py", "undone", f"{n(9)}_{n(8)}_revert_a2.py"],
-            [f"{n(7)}_{n(6)}_a1.py", "undone", f"{n(10)}_{n(9)}_revert_a1.py"],
+        self.assertEqual([r[:2] for r in result["reverted"]], [
+            [f"{n(8)}_{n(7)}_a2.py", "removed"],
+            [f"{n(7)}_{n(6)}_a1.py", "removed"],
         ])
+        self.assertEqual(self.sb.main_files(), SEED)
+
+    def test_revert_of_two_where_only_the_older_ran_keeps_just_the_older(self):
+        self.sb.open_pr("pr-a", {f"{n(7)}_{n(6)}_a1.py": migration_source(7, 6)})
+        self.sb.merge("pr-a")
+        self.sb.bot()
+        self.sb.deploy("uat")  # uat ran a1 only
+        self.sb.open_pr("pr-b", {f"{n(8)}_{n(7)}_a2.py": migration_source(8, 7)})
+        self.sb.merge("pr-b")
+        self.sb.bot()
+        run(self.sb.devops, "git", "fetch", "-q", "origin")
+        run(self.sb.devops, "git", "checkout", "-q", "-B", "main", "origin/main")
+        run(self.sb.devops, "git", "rm", "-q", f"{MIGRATIONS}/{n(7)}_{n(6)}_a1.py", f"{MIGRATIONS}/{n(8)}_{n(7)}_a2.py")
+        run(self.sb.devops, "git", "commit", "-q", "-m", "back out a1 and a2")
+        run(self.sb.devops, "git", "push", "-q", "origin", "main")
+        result = self.sb.bot()
+        self.assertEqual([r[:3] for r in result["reverted"]], [
+            [f"{n(8)}_{n(7)}_a2.py", "removed", ""],
+            [f"{n(7)}_{n(6)}_a1.py", "kept", "uat"],
+        ])
+        self.assertEqual(self.sb.main_files(), SEED + [f"{n(7)}_{n(6)}_a1.py"])
+        self.assertEqual(self.sb.main_chain_problems(), [])
 
     def test_revert_of_a_pr_the_bot_renamed(self):
         self.sb.open_pr("pr-a", {f"{n(7)}_{n(6)}_a.py": migration_source(7, 6)})
@@ -471,8 +519,8 @@ class RenumberAtMergeTests(unittest.TestCase):
         run(self.sb.devops, "git", "revert", "--abort", check=False)
         self.sb.revert(merge_b, tool=True)
         self.assertNotIn(f"{n(8)}_{n(7)}_b.py", self.sb.main_files())
-        self.assertEqual(self.sb.bot()["reverted"][0][:3], [f"{n(8)}_{n(7)}_b.py", "undone", f"{n(9)}_{n(8)}_revert_b.py"])
-        self.assertIn(f"{n(8)}_{n(7)}_b.py", self.sb.main_files())
+        self.assertEqual(self.sb.bot()["reverted"][0][:3], [f"{n(8)}_{n(7)}_b.py", "removed", ""])
+        self.assertNotIn(f"{n(8)}_{n(7)}_b.py", self.sb.main_files())
         self.assertEqual(self.sb.main_chain_problems(), [])
 
     def test_revert_in_the_same_batch_as_new_merges(self):
@@ -482,12 +530,12 @@ class RenumberAtMergeTests(unittest.TestCase):
         self.sb.merge("pr-c")  # no bot run in between
         result = self.sb.bot()
         self.assertEqual(self.sb.main_files(), SEED + [f"{n(7)}_{n(6)}_a.py", f"{n(8)}_{n(7)}_b.py",
-                                                       f"{n(9)}_{n(8)}_revert_a.py", f"{n(10)}_{n(9)}_c.py"])
+                                                       f"{n(9)}_{n(8)}_c.py"])
         self.assertEqual(self.sb.main_chain_problems(), [])
-        self.assertEqual(result["reverted"][0][1], "undone")
+        self.assertEqual(result["reverted"][0][1], "kept")
 
     def test_reverting_the_revert_changes_nothing(self):
-        # a stays undone: bringing it back means a new migration (the doc says so).
+        # a was kept (b follows it): reverting the revert has nothing left to bring back.
         merge_a, _ = self._merge_a_then_b()
         revert = self.sb.revert(merge_a)
         self.sb.bot()
@@ -591,7 +639,7 @@ class MoreScenarioTests(unittest.TestCase):
         tree = run(self.sb.origin, "git", "ls-tree", "-r", "--name-only", "main").stdout
         self.assertNotIn("app/code_b.py", tree)  # the code is reverted too
         self.assertNotIn(f"{n(8)}_{n(7)}_b.py", self.sb.main_files())
-        self.assertEqual(self.sb.bot()["reverted"][0][:2], [f"{n(8)}_{n(7)}_b.py", "undone"])
+        self.assertEqual(self.sb.bot()["reverted"][0][:2], [f"{n(8)}_{n(7)}_b.py", "removed"])
         self.assertNotIn("app/code_b.py", run(self.sb.origin, "git", "ls-tree", "-r", "--name-only", "main").stdout)
 
     def test_revert_of_a_rebase_merged_pr_with_two_commits(self):
@@ -608,9 +656,10 @@ class MoreScenarioTests(unittest.TestCase):
         self.assertEqual(self.files_after_seed(), [f"{n(7)}_{n(6)}_a.py"])
         self.assertNotIn("app/code_b.py", run(self.sb.origin, "git", "ls-tree", "-r", "--name-only", "main").stdout)
         self.assertEqual([r[:3] for r in self.sb.bot()["reverted"]], [
-            [f"{n(9)}_{n(8)}_b2.py", "undone", f"{n(10)}_{n(9)}_revert_b2.py"],
-            [f"{n(8)}_{n(7)}_b1.py", "undone", f"{n(11)}_{n(10)}_revert_b1.py"],
+            [f"{n(9)}_{n(8)}_b2.py", "removed", ""],
+            [f"{n(8)}_{n(7)}_b1.py", "removed", ""],
         ])
+        self.assertEqual(self.files_after_seed(), [f"{n(7)}_{n(6)}_a.py"])
         self.assertEqual(self.sb.main_chain_problems(), [])
 
     def test_someone_reverts_the_bot_commit_and_the_bot_fixes_it_again(self):
@@ -756,6 +805,25 @@ class PullRequestCheckTests(unittest.TestCase):
         result = self.sb.check(repo, "--base", "origin/main")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("is backed out by this PR", result.stdout)
+        # 6 follows 5: the bot will keep 5 and ask a person (a note here, not a failure).
+        self.assertIn("write a new migration that undoes it", result.stdout)
+
+    def test_backing_out_the_newest_migration_nothing_ran_notes_it_stays_removed(self):
+        repo = self.sb.clone("dev-del")
+        run(repo, "git", "checkout", "-q", "-b", "pr-del")
+        run(repo, "git", "rm", "-q", f"{MIGRATIONS}/{n(7)}_{n(6)}_a.py")
+        result = self.sb.check(repo, "--base", "origin/main")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("never ran on qa/uat/prod2, so it stays removed", result.stdout)
+
+    def test_backing_out_a_migration_uat_ran_is_allowed_with_a_note(self):
+        self.sb.deploy("uat")
+        repo = self.sb.clone("dev-del")
+        run(repo, "git", "checkout", "-q", "-b", "pr-del")
+        run(repo, "git", "rm", "-q", f"{MIGRATIONS}/{n(7)}_{n(6)}_a.py")
+        result = self.sb.check(repo, "--base", "origin/main")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("already ran on uat", result.stdout)
 
     def test_new_file_without_a_ticket_in_its_name_fails(self):
         repo = self._pr_merge_ref("pr-b", {fname(8, 7): migration_source(8, 7)})
@@ -881,7 +949,7 @@ class BotScriptTests(unittest.TestCase):
         self.assertNotIn("_c.py", comments[12])
         self.assertIn(f"{n(9)}_{n(8)}_c.py", comments[13])
 
-    def test_revert_comments_on_the_revert_pr(self):
+    def test_revert_of_a_followed_migration_fails_loudly_and_asks_a_person(self):
         self.sb.open_pr("pr-a", {f"{n(7)}_{n(6)}_a.py": migration_source(7, 6)})
         merge_a = self.merge("pr-a", 11)
         self.sb.open_pr("pr-b", {f"{n(8)}_{n(7)}_b.py": migration_source(8, 7)})
@@ -889,19 +957,37 @@ class BotScriptTests(unittest.TestCase):
         self.run_bot()
         self.prs[self.sb.revert(merge_a)] = 14  # the revert PR
         result, comments = self.run_bot()
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn(f"`{n(7)}_{n(6)}_a.py` was backed out", comments[14])
-        self.assertIn(f"`{n(9)}_{n(8)}_revert_a.py` undoes it", comments[14])
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("::error::", result.stdout)
+        self.assertIn(f"**Needs a person:** {n(7)}_{n(6)}_a.py was backed out", comments[14])
+        self.assertIn("the bot changed no schema", comments[14])
+        self.assertEqual(comments[14].count("Needs a person:"), 1)  # not repeated
+        self.assertNotIn("_revert_", comments[14])  # no undo migration
         self.assertNotIn("→", comments[14])  # nothing merged moves
 
-    def test_deployed_revert_comment_names_the_undo_migration(self):
+    def test_revert_nothing_ran_comments_that_it_stays_removed(self):
         self.sb.open_pr("pr-a", {f"{n(7)}_{n(6)}_a.py": migration_source(7, 6)})
         merge_a = self.merge("pr-a", 11)
         self.run_bot()
         self.prs[self.sb.revert(merge_a)] = 15
         result, comments = self.run_bot()
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn(f"`{n(8)}_{n(7)}_revert_a.py` undoes it", comments[15])
+        self.assertIn(f"`{n(7)}_{n(6)}_a.py` was backed out. It never ran on qa, uat or prod2, so it stays removed",
+                      comments[15])
+        self.assertIn("Nothing to do in this PR", comments[15])
+        self.assertNotIn(f"{n(7)}_{n(6)}_a.py", self.sb.main_files())
+
+    def test_revert_of_a_migration_qa_ran_fails_loudly_and_names_qa(self):
+        self.sb.open_pr("pr-a", {f"{n(7)}_{n(6)}_a.py": migration_source(7, 6)})
+        merge_a = self.merge("pr-a", 11)
+        self.run_bot()
+        self.sb.deploy("qa")
+        self.prs[self.sb.revert(merge_a)] = 16
+        result, comments = self.run_bot()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("already ran on qa", comments[16])
+        self.assertIn(f"{n(7)}_{n(6)}_a.py", self.sb.main_files())
+        self.assertNotIn("_revert_", comments[16])
 
     def test_renaming_a_migration_prod2_ran_fails_the_run_loudly(self):
         self.sb.open_pr("pr-a", {f"{n(7)}_{n(6)}_a.py": migration_source(7, 6)})

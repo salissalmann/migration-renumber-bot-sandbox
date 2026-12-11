@@ -8,7 +8,7 @@ name: Check Migration Conflicts
 #   * a new file without a ticket in its name: two PRs adding the same
 #     `<rev>_<down>_migration.py` is a git conflict that blocks the merge;
 #   * a migration already on main that the PR edits or renames.
-#   * a migration the bot would renumber although uat/prod2 already ran it
+#   * a migration the bot would renumber although qa/uat/prod2 already ran it
 #     under its current number (GitHub's deployment records);
 #   * on PRs into other branches (Release-*, hotfix): a broken chain, or a
 #     migration that is not on main yet under the same name.
@@ -51,7 +51,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # What uat/prod2 ran (deployment records): a PR that would renumber one of those fails.
+          # What qa/uat/prod2 ran (deployment records): a PR that would renumber one of those fails.
           export MIGRATION_DEPLOYED="$(bash flask/scripts/deployed_commits.sh)"
           if [ "${{ github.base_ref }}" = main ]; then
             python flask/scripts/rococo_migration_numbers.py check --base HEAD^1

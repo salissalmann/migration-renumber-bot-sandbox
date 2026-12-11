@@ -17,7 +17,6 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import time
 import unittest
 from pathlib import Path
 
@@ -339,53 +338,45 @@ class RenumberPostgresE2E(unittest.TestCase):
         self.assertDeployed(self.deploy(self.checkout("main", "before"), prod), prod, 8)
         return merge_a, prod
 
-    def test_revert_after_deploy_is_undone_on_prod_and_matches_a_fresh_build(self):
+    def test_revert_of_a_deployed_middle_migration_changes_no_schema(self):
+        # ALE-1850: the bot puts the file back and asks a person; it never runs a downgrade.
         merge_a, prod = self._a_then_b_deployed()
+        self.sb.deploy("prod2")
         self.sb.revert(merge_a)
         result = self.sb.bot()
-        self.assertEqual(result["reverted"][0][1], "undone")
+        self.assertEqual(result["reverted"][0][:3], [name(7, 6, "a"), "kept", "prod2"])
+        self.assertTrue(result["alerts"])
         build = self.checkout("main", "after")
-        self.assertDeployed(self.deploy(build, prod), prod, 9)
-        self.assertEqual(self.runs(prod), ["up:a", "up:b", "down:a"])
-        self.assertNotIn("feature_a", self.tables(prod))
-        self.assertIn("feature_b", self.tables(prod))
-
+        self.assertDeployed(self.deploy(build, prod), prod, 8)  # nothing new to run
+        self.assertEqual(self.runs(prod), ["up:a", "up:b"])  # no down:a
+        self.assertIn("feature_a", self.tables(prod))
         fresh = self.create_db("fresh")
-        self.assertDeployed(self.deploy(build, fresh), fresh, 9)
+        self.assertDeployed(self.deploy(build, fresh), fresh, 8)
         self.assertEqual(self.tables(fresh), self.tables(prod))
 
-        # The undo migration rolls back too: rb brings feature_a back.
-        self.assertEqual(self.rococo(build, prod, "rb").returncode, 0)
-        self.assertEqual(self.version(prod), n(8))
-        self.assertIn("feature_a", self.tables(prod))
-        self.assertDeployed(self.deploy(build, prod), prod, 9)
-        self.assertNotIn("feature_a", self.tables(prod))
-
-    def test_revert_before_any_deploy_is_still_undone_and_builds(self):
-        # Merged means live (QA runs main), so even this one is undone, never dropped.
+    def test_revert_of_the_newest_migration_nothing_ran_is_removed_and_builds(self):
         self.sb.open_pr("pr-a", {name(7, 6, "a"): feature(7, 6, "a")})
         merge_a = self.sb.merge("pr-a")
         self.sb.bot()
-        self.sb.open_pr("pr-b", {name(8, 7, "b"): feature(8, 7, "b")})
-        self.sb.merge("pr-b")
-        self.sb.bot()
         self.sb.revert(merge_a)
-        self.assertEqual(self.sb.bot()["reverted"][0][1], "undone")
+        self.assertEqual(self.sb.bot()["reverted"][0][1], "removed")
         fresh = self.create_db("fresh")
-        self.assertDeployed(self.deploy(self.checkout("main", "after"), fresh), fresh, 9)
-        self.assertEqual(self.runs(fresh), ["up:a", "up:b", "down:a"])
+        self.assertDeployed(self.deploy(self.checkout("main", "after"), fresh), fresh, 6)
         self.assertNotIn("feature_a", self.tables(fresh))
+        self.assertEqual(self.runs(fresh), [])
 
-    def test_revert_of_the_newest_deployed_migration(self):
+    def test_revert_of_the_newest_deployed_migration_is_kept_not_dropped(self):
         self.sb.open_pr("pr-a", {name(7, 6, "a"): feature(7, 6, "a")})
         merge_a = self.sb.merge("pr-a")
         self.sb.bot()
         prod = self.create_db("prod")
         self.assertDeployed(self.deploy(self.checkout("main", "before"), prod), prod, 7)
+        self.sb.deploy("qa")
         self.sb.revert(merge_a)
-        self.sb.bot()
-        self.assertDeployed(self.deploy(self.checkout("main", "after"), prod), prod, 8)
-        self.assertNotIn("feature_a", self.tables(prod))
+        self.assertEqual(self.sb.bot()["reverted"][0][:3], [name(7, 6, "a"), "kept", "qa"])
+        self.assertDeployed(self.deploy(self.checkout("main", "after"), prod), prod, 7)
+        self.assertIn("feature_a", self.tables(prod))  # the person decides; nothing is dropped
+        self.assertEqual(self.runs(prod), ["up:a"])
 
     # --- 7. reverting a migration a later one depends on --------------------
 
@@ -422,11 +413,13 @@ class RenumberPostgresE2E(unittest.TestCase):
         cases.run(repo, sys.executable, str(cases.SCRIPT), "repair", "--since", "HEAD^1")
         return self.deploy(repo / MIGRATIONS, self.create_db("ci"))
 
-    def test_reverting_a_migration_others_depend_on_fails_ci_before_merge(self):
+    def test_reverting_a_migration_others_depend_on_keeps_it_and_builds(self):
+        # Before ALE-1850 an automatic undo tried DROP TABLE feature_a and child_b blocked it.
+        # Now a's file is kept (b follows it), so CI builds and nothing is dropped.
         merge_a = self._dependent()
-        result = self._ci_on_revert_pr(merge_a)  # the undo's DROP TABLE feature_a is blocked by child_b
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("revert_a", result.stdout)
+        result = self._ci_on_revert_pr(merge_a)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("revert_a", result.stdout)
 
 
 if __name__ == "__main__":
