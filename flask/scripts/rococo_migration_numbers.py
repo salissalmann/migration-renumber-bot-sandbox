@@ -47,9 +47,10 @@ The bot keeps the last main commit it checked in the tag
 
 Deployments. The workflow passes the commits GitHub recorded as deployed
 (Deployments API, environments qa/uat/prod2 by default) in MIGRATION_DEPLOYED
-as "env=sha env=sha". `check-deployed` fails when one of those has a
-migration main lacks (a hotfix migration that skipped main), and the PR
-check fails a PR that would renumber a migration that already ran there.
+as "env=sha env=sha", newest first. `check-deployed` fails when the newest
+deployment of an environment has a migration main lacks (a hotfix migration
+that skipped main); the PR check fails a PR that would renumber a migration
+that ran in any of them.
 
   revert COMMITS     Make a revert commit of a merged PR (merge, squash or
                      every rebased commit) on the current branch. Unlike GitHub's Revert button this works when
@@ -434,11 +435,26 @@ def _ref_exists(repo: Path, ref: str) -> bool:
     return git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}", check=False).returncode == 0
 
 
-def deployed_migrations(repo: Path) -> tuple:
-    """({name: ("qa, uat", Migration)}, warnings) for the deployed commits in MIGRATION_DEPLOYED."""
-    found, warnings = {}, []
+def deployed_entries(latest_only: bool = False) -> list:
+    """[(environment, sha)] from MIGRATION_DEPLOYED, newest first per environment (the
+    Deployments API order). latest_only: just the newest, i.e. what each environment runs now."""
+    entries, seen = [], set()
     for entry in os.environ.get(DEPLOYED_VAR, "").split():
         environment, _, sha = entry.partition("=")
+        if latest_only and environment in seen:
+            continue
+        seen.add(environment)
+        entries.append((environment, sha))
+    return entries
+
+
+def deployed_migrations(repo: Path, latest_only: bool = False) -> tuple:
+    """({name: ("qa, uat", Migration)}, warnings) for the deployed commits in MIGRATION_DEPLOYED.
+
+    The whole history by default: the PR check must never rename a migration that ran
+    anywhere. latest_only: what each environment runs now (the post-deploy check)."""
+    found, warnings = {}, []
+    for environment, sha in deployed_entries(latest_only):
         if not sha or not _ref_exists(repo, sha):
             warnings.append(f"deployed commit {sha[:12] or '?'} ({environment}) is not in this clone; skipped")
             continue
@@ -446,7 +462,7 @@ def deployed_migrations(repo: Path) -> tuple:
             environments, _ = found.setdefault(m.name, ([], m))
             if environment not in environments:
                 environments.append(environment)
-    return {name: (", ".join(envs), m) for name, (envs, m) in found.items()}, warnings
+    return {name: (", ".join(sorted(envs)), m) for name, (envs, m) in found.items()}, warnings
 
 
 def _added_in(repo: Path, ref: str, name: str) -> str:
@@ -644,9 +660,11 @@ def check(repo: Path, base: str = None, strict: bool = False, require_on: str = 
 
 
 def check_deployed(repo: Path, main_ref: str = "origin/main") -> int:
-    """After a deploy: did the deployed commits (MIGRATION_DEPLOYED) run a migration main lacks?"""
+    """After a deploy: does what an environment runs now (its newest deployment in
+    MIGRATION_DEPLOYED) have a migration main lacks? Older deployments are not compared
+    (ALE-1855): a migration reverted from main long ago, by hand, would fail every run."""
     repo = Path(repo)
-    live, warnings = deployed_migrations(repo)
+    live, warnings = deployed_migrations(repo, latest_only=True)
     for warning in warnings:
         print(f"[migrations] Note: {warning}")
     if not os.environ.get(DEPLOYED_VAR, "").split():

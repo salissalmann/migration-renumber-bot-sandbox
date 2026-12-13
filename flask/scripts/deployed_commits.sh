@@ -4,7 +4,8 @@
 # runs of deploy.yml from main, Release-* or hotfix branches; the deployment
 # record (environment + sha) is the only reliable answer, not a branch name.
 #
-# Prints "env=sha env=sha ..." (the last few deployments of each environment)
+# Prints "env=sha env=sha ..." (the last deployments of each environment, newest
+# first, as the API returns them: check-deployed reads the first one per environment)
 # and fetches those commits so they can be read. Needs GH_TOKEN with
 # deployments: read and GITHUB_REPOSITORY. Environments: MIGRATION_DEPLOYED_ENVIRONMENTS
 # (default "qa uat prod2"); how many records per environment: MIGRATION_DEPLOYED_DEPTH

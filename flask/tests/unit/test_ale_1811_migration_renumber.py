@@ -176,7 +176,8 @@ class Sandbox:
         """A deploy.yml run: GitHub records (environment, sha). The workflow passes those to the
         scripts in MIGRATION_DEPLOYED and fetches the commits; the bot clone gets them here."""
         sha = run(self.origin, "git", "rev-parse", ref).stdout.strip()
-        os.environ[numbers.DEPLOYED_VAR] = f"{os.environ.get(numbers.DEPLOYED_VAR, '')} {environment}={sha}".strip()
+        # Newest first, like the Deployments API (and deployed_commits.sh).
+        os.environ[numbers.DEPLOYED_VAR] = f"{environment}={sha} {os.environ.get(numbers.DEPLOYED_VAR, '')}".strip()
         run(self.bot_repo, "git", "fetch", "-q", "origin", ref)
         return sha
 
@@ -756,6 +757,42 @@ class MoreScenarioTests(unittest.TestCase):
         self.sb.deploy("uat")
         out = run(self.sb.bot_repo, sys.executable, str(SCRIPT), "check-deployed", check=False)
         self.assertEqual(out.returncode, 0, out.stderr)
+
+    def _old_qa_deploy_of_a_migration_main_dropped(self):
+        """qa once ran X from a branch; X never reached main (like 464_459 reverted by hand
+        before the bot). qa has run main since."""
+        self.sb.open_pr("feature-x", {f"{n(8)}_{n(7)}_x.py": migration_source(8, 7)})
+        self.sb.deploy("qa", "feature-x")
+        run(self.sb.bot_repo, "git", "fetch", "-q", "origin")
+
+    def test_post_deploy_check_compares_only_what_each_environment_runs_now(self):
+        # ALE-1855: an old qa deploy of a migration main no longer has must not fail every run.
+        self._old_qa_deploy_of_a_migration_main_dropped()
+        self.sb.deploy("qa")  # qa runs main now
+        out = run(self.sb.bot_repo, sys.executable, str(SCRIPT), "check-deployed", check=False)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("_x.py", out.stderr)
+
+    def test_post_deploy_check_still_fails_while_the_environment_runs_it(self):
+        self._old_qa_deploy_of_a_migration_main_dropped()  # newest qa deploy is the branch
+        out = run(self.sb.bot_repo, sys.executable, str(SCRIPT), "check-deployed", check=False)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn(f"{n(8)}_{n(7)}_x.py (qa)", out.stderr)
+
+    def test_pr_check_still_protects_migrations_from_older_deploys(self):
+        # The PR check keeps the whole history: x ran on qa once under 8, so a PR that
+        # brings x to main where it would be renamed still fails.
+        self._old_qa_deploy_of_a_migration_main_dropped()
+        self.sb.deploy("qa")
+        self.sb.open_pr("pr-o", {f"{n(8)}_{n(7)}_o.py": migration_source(8, 7)})
+        self.sb.merge("pr-o")
+        self.sb.bot()
+        back = self.sb.clone("back-x")
+        run(back, "git", "checkout", "-q", "-B", "bring-x", "origin/main")
+        run(back, "git", "merge", "-q", "--no-edit", "origin/feature-x")
+        out = self.sb.check(back, "--base", "origin/main")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("already ran on qa", out.stderr)
 
 
 class PullRequestCheckTests(unittest.TestCase):
